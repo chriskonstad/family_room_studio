@@ -67,8 +67,13 @@ export const SHAPES = [
  * is the one that finds the layout that doesn't. */
 const LONG_ROSTER = [
   ['Alexandra', '🦊'], ['Christopher', '🐙'], ['Emmanuelle', '🐸'], ['Bartholomew', '🦉'],
-  ['Georgina', '🐝'], ['Maximilian', '🦄'], ['Anastasia', '🐳'], ['Hal', '🦁']
+  ['Georgina', '🐝'], ['Maximilian', '🦄'], ['Anastasia', '🐳'], ['Hal', '🦁'],
+  ['Konstantin', '🐼'], ['Wilhelmina', '🐨'], ['Jo', '🐯'], ['Evangeline', '🐰'],
+  ['Montgomery', '🦒'], ['Persephone', '🐧'], ['Sebastian', '🦖'], ['Clementine', '🐞']
 ];
+// The biggest table a game can seat is the one worth measuring — the shell enforces
+// manifest.maxPlayers, so a game that says 16 gets 16 phones here.
+const tableMax = (manifest) => Math.min(LONG_ROSTER.length, manifest.maxPlayers || 8);
 
 /* -------------------------------------------------------------- recording --- */
 
@@ -82,7 +87,7 @@ const LONG_ROSTER = [
  */
 async function record(dir, { seed, players, screens, leave, ui, bot }) {
   const { manifest } = loadBundle(dir);
-  const lo = manifest.minPlayers || 1, hi = Math.min(8, manifest.maxPlayers || 8);
+  const lo = manifest.minPlayers || 1, hi = tableMax(manifest);
   const n = Math.max(lo, Math.min(hi, players));
   const teamIds = manifest.teams === 'required' ? SHELL_TEAMS.slice(0, 2).map(t => t.id) : null;
   const roster = LONG_ROSTER.slice(0, n).map(([name, emoji], i) => ({
@@ -658,7 +663,7 @@ export async function checkPhones(gameKey, { seed = 1, shapes = SHAPES, shots = 
   let extra = [];
   if (existsSync(join(dir, 'phone-states.mjs'))) extra = (await import(pathToFileURL(join(dir, 'phone-states.mjs')).href)).default || [];
 
-  const hi = Math.min(8, manifest.maxPlayers || 8), lo = Math.max(manifest.minPlayers || 1, 2);
+  const hi = tableMax(manifest), lo = Math.max(manifest.minPlayers || 1, 2);
   const screenModes = manifest.screen === 'optional' ? [0, 1] : [defaultScreens(manifest)];
   // A full table (the tightest layout), a small one, and — when the game can run
   // either way — the full table again with the other screen setting.
@@ -746,7 +751,7 @@ export async function checkPhones(gameKey, { seed = 1, shapes = SHAPES, shots = 
 
 /** A hand-written state: a client phone booted and handed exactly these messages. */
 async function checkState(b, dir, bundle, manifest, entry, shapes, sdk, engine, shots) {
-  const n = entry.players || Math.min(8, manifest.maxPlayers || 8);
+  const n = entry.players || tableMax(manifest);
   const roster = LONG_ROSTER.slice(0, n).map(([name, emoji], i) => ({ id: 'p' + i, name, emoji }));
   const me = entry.as || 'p1';
   const cfg = { me: roster.find(p => p.id === me), players: roster, teams: [], isHost: false, saved: null, seed: 1 };

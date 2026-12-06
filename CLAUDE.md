@@ -101,9 +101,11 @@ changed. See `FR-GAME.md`.
 5. **Name your timers (`FR.timers`) and `cancelAll()` when the game ends.**
 6. **Don't handle connections** (enforced): see above.
 7. **Nothing on a phone scrolls** (enforced). Design for an iPhone SE (375×603 for
-   the game) with the biggest table the manifest allows and the longest names. Dense
-   layouts at high player counts (STREAK, TAPAS, LIAR'S DICE), fanned hands (SUMMIT)
-   and "+N earlier" folds (SCRAMBLE) are the patterns.
+   the game) with the biggest table the manifest allows and the longest names —
+   `phone.mjs` measures exactly that table, so `"maxPlayers": 16` means sixteen phones
+   with long names on an iPhone SE. Dense layouts at high player counts (STREAK and
+   LIAR'S DICE go one line a seat past eight, TAPAS), fanned hands (SUMMIT) and "+N
+   earlier" folds (SCRAMBLE) are the patterns.
 8. Games are plain ES5-ish scripts injected into WKWebView — no imports, no fetch,
    no external hosts.
 
@@ -120,7 +122,7 @@ node harness/mutants.mjs <key> [--verbose]
 A failure prints a **reproduce command — run it verbatim**; it pins the seed,
 player count and every mode.
 
-Batches rotate table sizes (2–8, clamped to the manifest) and modes: hostile input
+Batches rotate table sizes (2–16, clamped to the manifest) and modes: hostile input
 (intents no UI offered, ghost senders); a 44s pause (replayed without the pause —
 the game must say exactly the same things); one player driven entirely through
 their phone's real controls; a reconnect right after a player acts — warm (must be

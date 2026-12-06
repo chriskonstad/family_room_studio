@@ -8,10 +8,19 @@
  * per-phone — comparing one phone's fresh view against another's stale one would
  * false-positive.
  */
+/* A phone is sent its own `state` and, since 1.1, the screen's dice-free `table`
+ * broadcast too (which phones ignore). What a phone SHOWS is its last `state`. */
+const shown = (table, id) => {
+  const seen = table._lastState || (table._lastState = {});
+  const v = table.view(id);
+  if (v && v.t === 'state') seen[id] = v.s;
+  return seen[id] || null;
+};
+
 function liarsdiceInvariantsBase({ table, players, done, result }) {
   const seen = table._diceSeen || (table._diceSeen = {});
   for (const id of players) {
-    const s = table.view(id)?.s;
+    const s = shown(table, id);
     if (!s) continue;
 
     let total = 0;
@@ -39,7 +48,7 @@ function liarsdiceInvariantsBase({ table, players, done, result }) {
     }
   }
   if (done && result && result.winnerId) {
-    const s = table.view(players[0])?.s;
+    const s = shown(table, players[0]);
     if (s && (s.diceCount[result.winnerId] || 0) <= 0) {
       return `winner ${result.winnerId} finished with no dice`;
     }

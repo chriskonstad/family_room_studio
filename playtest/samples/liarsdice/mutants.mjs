@@ -4,7 +4,7 @@ export default [
     // Shipped until this release: at eight players on an iPhone SE, the bid controls
     // were below the bottom of the screen.
     name: 'a full table gets the roomy seats and pushes the bid controls off screen',
-    file: 'game.js', find: "'<div class=\"table' + (view.order.length > 6 ? ' many' : '') + '\">'", replace: "'<div class=\"table\">'",
+    file: 'game.js', find: "(crowded() ? ' crowd' : view.order.length > 6 ? ' many' : '')", replace: "''",
     checks: ['phone']
   },
   {
@@ -24,5 +24,10 @@ export default [
     name: 'whoever calls the bluff loses the die, right or wrong',
     file: 'game.js', find: 'const loser = bidWasTrue ? from : G.lastBidder;', replace: 'const loser = from;',
     checks: ['playtest']
+  },
+  {
+    name: 'a sixteen-seat table keeps the two-line seats and runs off an iPhone SE',
+    file: 'game.js', find: 'function crowded() { return view.order.length > 8; }',
+    replace: 'function crowded() { return false; }', checks: ['phone']
   }
 ];

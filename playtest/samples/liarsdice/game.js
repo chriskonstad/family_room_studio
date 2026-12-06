@@ -199,8 +199,20 @@ function createGame(Table, root) {
     };
   }
 
+  /* What a shared screen sees: the table with nobody's dice on it until a challenge
+   * turns them all over. A screen is only ever handed broadcasts, so this is its
+   * whole world; phones get the same message and ignore it (their own `state`,
+   * sent privately, carries their dice). */
+  function tableView() {
+    const s = publicFor(null);
+    delete s.ownDice;
+    delete s.legalBids;
+    return s;
+  }
+
   function syncAll() {
     if (!G) return;
+    Table.broadcast({ t:'table', s:tableView() });
     // Never sendTo yourself: the host renders its own copy directly below, and a
     // self-send loops back into onMessage as a bogus 'state' intent for the reducer
     // to refuse — noise on the wire and in the rejection log, found by the fuzzer.
@@ -240,7 +252,7 @@ function createGame(Table, root) {
       '</div>' +
       '<div class="banner">' + esc(view.banner) + '</div>' +
       renderBidBox() +
-      '<div class="table' + (view.order.length > 6 ? ' many' : '') + '">' + view.order.map(renderSeat).join('') + '</div>' +
+      '<div class="table' + (crowded() ? ' crowd' : view.order.length > 6 ? ' many' : '') + '">' + view.order.map(renderSeat).join('') + '</div>' +
       '<div class="controls">' + renderControls() + '</div>';
     wireControls();
   }
@@ -260,6 +272,10 @@ function createGame(Table, root) {
       '</div>' + truth + '</div>';
   }
 
+  /* Past eight seats a seat is one line — name, then its dice when they can be seen and
+   * a count when they can't — so sixteen fit above the controls on an iPhone SE. */
+  function crowded() { return view.order.length > 8; }
+
   function renderSeat(id) {
     const out = (view.diceCount[id] || 0) <= 0;
     const classes = ['seat'];
@@ -267,6 +283,14 @@ function createGame(Table, root) {
     if (id === view.current && view.phase === 'bidding') classes.push('turn');
     if (out) classes.push('out');
     if (view.order.length > 6 && view.phase === 'bidding' && id !== MY) classes.push('compact');
+    if (crowded()) {
+      const shown = !out && (view.reveal || id === MY);
+      return '<div class="' + classes.join(' ') + '"><span class="emo">' + esc(view.emojis[id] || '') + '</span>' +
+        '<span class="name">' + esc(view.names[id] || id) + '</span>' +
+        (shown ? '<span class="pips">' + renderDice(id) + '</span>'
+               : '<span class="dice-left">' + (out ? 'out' : view.diceCount[id] + ' 🎲') + '</span>') +
+      '</div>';
+    }
     return '<div class="' + classes.join(' ') + '">' +
       '<div class="who"><span>' + esc(view.emojis[id] || '') + '</span><span class="name">' + esc(view.names[id] || id) +
       '</span><span class="dice-left">' + (view.diceCount[id] || 0) + ' dice</span></div>' +

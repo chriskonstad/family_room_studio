@@ -2,13 +2,15 @@
  * Phone screens a played game doesn't reach, drawn and held to the same layout rules as
  * every played screen (see harness/phone.mjs).
  *
- * FISHBOWL seats TEN, and the played layouts stop at eight. The entry screen is the one
- * that grows with the table — everybody still writing is named on it — and a giver's
+ * FISHBOWL seats SIXTEEN. The played layouts reach that too, but with the harness's
+ * roster; these use wider names. The entry screen is the one that grows with the table — everybody still writing is named on it — and a giver's
  * card is the one that grows with what people type (forty characters is the cap).
  */
 const NAMES = ['Alexandra', 'Christopher', 'Emmanuelle', 'Bartholomew', 'Georgina',
-               'Maximilian', 'Anastasia', 'Hal', 'Josephine', 'Sebastian'];
-const EMOJIS = ['🦊', '🐙', '🐸', '🦉', '🐝', '🦄', '🐳', '🦁', '🦩', '🐢'];
+               'Maximilian', 'Anastasia', 'Hal', 'Josephine', 'Sebastian',
+               'Konstantin', 'Wilhelmina', 'Evangeline', 'Montgomery', 'Persephone', 'Clementine'];
+const EMOJIS = ['🦊', '🐙', '🐸', '🦉', '🐝', '🦄', '🐳', '🦁', '🦩', '🐢',
+                '🐼', '🐨', '🐰', '🦒', '🐧', '🐞'];
 const ids = NAMES.map((_, i) => 'p' + i);
 const each = (f) => Object.fromEntries(ids.map((id, i) => [id, f(id, i)]));
 
@@ -24,18 +26,18 @@ const entry = (counts, dones) => ({ t: 'state', s: { ...base, phase: 'entry',
 
 export default [
   {
-    name: 'ten at the table, nobody done writing',
-    as: 'p1', players: 8,
+    name: 'sixteen at the table, nobody done writing',
+    as: 'p1', players: 16,
     messages: [entry(each(() => 0), each(() => false))]
   },
   {
-    name: 'ten at the table, done, the rest still writing',
-    as: 'p1', players: 8,
+    name: 'sixteen at the table, done, the rest still writing',
+    as: 'p1', players: 16,
     messages: [entry(each((id) => id === 'p1' ? 6 : 2), each((id) => id === 'p1'))]
   },
   {
     name: 'the giver, with a forty-character phrase',
-    as: 'p1', players: 8,
+    as: 'p1', players: 16,
     messages: [
       { t: 'state', s: { ...base, phase: 'turn', totalPhrases: 40, counts: each(() => 4), dones: each(() => true),
         writing: [], activeTeamId: 't2', giver: 'p1', bowlLeft: 40, now: 0, turnEnds: 60000, secondsLeft: 60, canSkip: true } },

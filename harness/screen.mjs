@@ -296,7 +296,9 @@ export async function checkScreen(gameKey, { games = 6, seed = 1, verbose = fals
 
   for (let g = 0; g < games; g++) {
     const s = seed + g;
-    const table = await runGame({ game: dir, seed: s, screens: 1 });
+    // Every other game at the biggest table the game seats (the runner clamps to
+    // manifest.maxPlayers): a scoreboard that reads at 3 can spill at 16.
+    const table = await runGame({ game: dir, seed: s, screens: 1, players: g % 2 ? 3 : 999 });
     const r = rng(s);
     const who = { players: table.roster, teams: table.teams, seed: table.seed };
     const screen = bootScreen(dir, who);
