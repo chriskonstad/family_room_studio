@@ -101,6 +101,26 @@
   .board.xdense .prow .tot{display:block; flex:none; color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; text-align:right}
   .board.xdense .prow .tot b{color:var(--text); font-size:14px}
 
+  /* Nine to sixteen: still one line a player, everything a notch smaller. */
+  .board.crowd{gap:2px}
+  .board.crowd .prow{min-height:24px; padding:1px 6px; border-radius:7px; gap:5px; border-width:1.5px}
+  .board.crowd .prow .top{max-width:24%; font-size:12.5px; gap:3px}
+  .board.crowd .prow .pemoji{font-size:13px}
+  .board.crowd .prow .chips{min-height:19px; gap:1px; flex-wrap:nowrap}
+  .board.crowd .c{min-width:16px; height:19px; font-size:12px; border-radius:4px; padding:0 2px; box-shadow:none}
+  .board.crowd .c.save{font-size:8px}
+  .board.crowd .empty{font-size:11px}
+  .board.crowd .prow .tot{font-size:11px}
+  .board.crowd .prow .tot b{font-size:13px}
+  .sheet.crowd{padding:14px; max-height:100%}
+  .sheet.crowd .rowbtns{display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:6px}
+  .sheet.crowd .rowbtns button{padding:8px 6px; font-size:14px; min-height:44px; min-width:0}
+  .sheet.crowd .bname{display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .sheet.crowd .score-row{padding:2px; font-size:13px}
+  .sheet.crowd .score-row .pts b{font-size:13px}
+  .sheet.crowd .sub{margin-bottom:6px}
+  .sheet.crowd .cta{margin-top:8px}
+  .sname{min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
   .ctrl{padding-top:10px}
   .btnrow{display:flex; gap:10px}
   button{font:inherit; cursor:pointer; border:1px solid var(--line); background:#1d4034; color:var(--text);

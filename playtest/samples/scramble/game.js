@@ -71,14 +71,15 @@ function createGame(Table, root) {
    * a cross. See cellUnder: 0.20 measured best against synthetic finger paths. */
   const DEAD_CORNER = 0.20;
 
-  /* A themed game is allowed more rolls to find a grid the theme can live on,
-   * and stops early once it has this many theme words available. */
-  /* How many theme words to plant, and how many planted boards to try before
-   * settling for a rolled one. Six is where the measurements stop improving:
-   * the dice only carry so many of a theme's letters at once (there is exactly
-   * one `b` among the sixteen), so asking for eight gets the same five. */
+  /* How many theme words to plant per board, and how many planted boards to
+   * build and compare. Six is where planting stops improving: the dice only carry
+   * so many of a theme's letters at once (there is exactly one `b` among the
+   * sixteen), so asking for ten gets the same six. What DOES help is choice —
+   * building twelve boards and keeping the most themed one took the average from
+   * about six theme words a board to about ten, and the worst board from three to
+   * seven (40 seeds each, 1.7). Twelve solves is ~20ms on the host, once a round. */
   const THEME_WORDS_WANTED = 6;
-  const PLANT_TRIES = 4;
+  const PLANT_TRIES = 12;
 
   const WHY = {
     letters: 'letters only',
@@ -159,14 +160,15 @@ function createGame(Table, root) {
     /* A themed grid is BUILT, not hoped for. Re-rolling found an average of two
      * baby words on a board of 143 — the occasion was a scoring rule and a
      * colour scheme and nothing you could see in the letters. Planting puts the
-     * words in and then lets the dice fill the rest, which roughly doubles it;
-     * the playability floor still decides whether a grid is good enough to keep,
-     * and a planted board that fails it falls through to an ordinary roll. */
+     * words in and then lets the dice fill the rest. Every planted board is
+     * built and the most themed playable one kept (see PLANT_TRIES); the
+     * playability floor still decides whether a grid is good enough to keep,
+     * and if no planted board passes it the round falls through to a roll. */
     if (themed) {
       for (let i = 0; i < PLANT_TRIES; i++) {
         const made = R.plant(G.theme, rng, THEME_WORDS_WANTED);
         if (!made) break;
-        if (consider(made.grid)) break;
+        consider(made.grid);
       }
     }
     if (!best || !best.ok) {

@@ -370,20 +370,28 @@ function createScreen(Table, screen) {
     return SEAT_TINT;
   }
 
+  /* Past eight seats one line of people gets too thin to read across a room, so
+   * the table splits in two: two columns down a TV, two rows along an iPad. */
+  function seatLines(v) { return (v.seats || []).length > 8 ? 2 : 1; }
+
   /** A TV is wide: the table goes down the right-hand side. */
   function drawPeopleColumn(ctx, box, v, now) {
     var seats = v.seats || [];
     if (!seats.length) return;
-    var rowH = Math.min(box.h / Math.max(seats.length, 1), box.h * 0.2);
-    var top = box.y + (box.h - rowH * seats.length) / 2;
+    var cols = seatLines(v), perCol = Math.ceil(seats.length / cols);
+    var gap = cols > 1 ? box.w * 0.03 : 0;
+    var colW = (box.w - gap * (cols - 1)) / cols;
+    var rowH = Math.min(box.h / perCol, box.h * 0.2);
+    var top = box.y + (box.h - rowH * perCol) / 2;
     for (var i = 0; i < seats.length; i++) {
       var id = seats[i];
-      var y = top + rowH * i;
-      panel(ctx, box.x, y + rowH * 0.08, box.w, rowH * 0.84, rowH * 0.18, highlight(v, id, now));
-      fitted(ctx, shortName(v, id), box.w * 0.62, rowH * 0.34,
-             box.x + box.w * 0.06, y + rowH * 0.5, INK, 'left', 'middle');
-      fitted(ctx, cellValue(v, id), box.w * 0.3, rowH * 0.4,
-             box.x + box.w * 0.94, y + rowH * 0.5,
+      var x = box.x + (colW + gap) * Math.floor(i / perCol);
+      var y = top + rowH * (i % perCol);
+      panel(ctx, x, y + rowH * 0.08, colW, rowH * 0.84, rowH * 0.18, highlight(v, id, now));
+      fitted(ctx, shortName(v, id), colW * 0.62, rowH * 0.34,
+             x + colW * 0.06, y + rowH * 0.5, INK, 'left', 'middle');
+      fitted(ctx, cellValue(v, id), colW * 0.3, rowH * 0.4,
+             x + colW * 0.94, y + rowH * 0.5,
              justPaid(v, id) && v.phase === 'tally' ? GOOD : INK, 'right', 'middle');
     }
   }
@@ -392,16 +400,18 @@ function createScreen(Table, screen) {
   function drawPeopleStrip(ctx, box, v, now) {
     var seats = v.seats || [];
     if (!seats.length) return;
-    var colW = box.w / seats.length;
+    var rows = seatLines(v), perRow = Math.ceil(seats.length / rows);
+    var colW = box.w / perRow, rowH = box.h / rows;
     for (var i = 0; i < seats.length; i++) {
       var id = seats[i];
-      var x = box.x + colW * i;
-      panel(ctx, x + colW * 0.05, box.y + box.h * 0.1, colW * 0.9, box.h * 0.8, colW * 0.12,
+      var x = box.x + colW * (i % perRow);
+      var y = box.y + rowH * Math.floor(i / perRow);
+      panel(ctx, x + colW * 0.05, y + rowH * 0.1, colW * 0.9, rowH * 0.8, colW * 0.12,
             highlight(v, id, now));
-      fitted(ctx, shortName(v, id), colW * 0.82, box.h * 0.22,
-             x + colW / 2, box.y + box.h * 0.34, INK, 'center', 'middle');
-      fitted(ctx, cellValue(v, id), colW * 0.82, box.h * 0.34,
-             x + colW / 2, box.y + box.h * 0.68,
+      fitted(ctx, shortName(v, id), colW * 0.82, rowH * 0.22,
+             x + colW / 2, y + rowH * 0.34, INK, 'center', 'middle');
+      fitted(ctx, cellValue(v, id), colW * 0.82, rowH * 0.34,
+             x + colW / 2, y + rowH * 0.68,
              justPaid(v, id) && v.phase === 'tally' ? GOOD : INK, 'center', 'middle');
     }
   }
@@ -426,12 +436,12 @@ function createScreen(Table, screen) {
     var main, people, tall = b.portrait;
 
     if (tall) {
-      var ph = Math.min(restH * 0.3, b.u(0.3));
+      var ph = seatLines(v) > 1 ? Math.min(restH * 0.36, b.u(0.4)) : Math.min(restH * 0.3, b.u(0.3));
       main = FRScreen.box({ width: env.width, height: env.height,
         safe: { top: restY, left: b.x, right: env.width - b.right, bottom: env.height - (restY + restH - ph) } });
       people = { x: b.x, y: restY + restH - ph, w: b.w, h: ph };
     } else {
-      var pw = Math.max(b.w * 0.22, b.u(0.26));
+      var pw = seatLines(v) > 1 ? Math.max(b.w * 0.36, b.u(0.5)) : Math.max(b.w * 0.22, b.u(0.26));
       main = FRScreen.box({ width: env.width, height: env.height,
         safe: { top: restY, left: b.x, right: env.width - (b.right - pw - b.u(0.03)), bottom: env.height - b.bottom } });
       people = { x: b.right - pw, y: restY, w: pw, h: restH };

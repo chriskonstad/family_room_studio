@@ -3,7 +3,7 @@ export default [
   {
     "name": "eight players on a small phone get the roomy layout (rows below the fold)",
     "file": "game.js",
-    "find": "const density = v.players.length >= 7 ? ' dense xdense' : v.players.length >= 5 ? ' dense' : '';",
+    "find": "const density = crowd ? ' dense xdense crowd' : v.players.length >= 7 ? ' dense xdense' : v.players.length >= 5 ? ' dense' : '';",
     "replace": "const density = '';",
     "checks": [
       "phone"
@@ -32,5 +32,12 @@ export default [
     "file": "game.js",
     "find": "if (table) table.freeze(!G.pending && (G.work.length > 0 || !!G.ending));",
     "replace": "if (table) table.freeze(false);"
+  },
+  {
+    "name": "a sixteen-player table keeps the eight-player rows and the board scrolls",
+    "file": "game.js",
+    "find": "const crowd = v.players.length > 8;",
+    "replace": "const crowd = false;",
+    "checks": ["phone"]
   }
 ];

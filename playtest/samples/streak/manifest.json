@@ -1,11 +1,12 @@
 {
   "id": "com.chris.streak",
-  "version": "1.2.3",
+  "version": "1.3.0",
   "name": "STREAK",
   "entry": "index.html",
   "iconEmoji": "🔥",
   "minPlayers": 2,
-  "maxPlayers": 8,
+  "maxPlayers": 16,
   "author": "Chris",
+  "screen": "optional",
   "description": "Push your luck flipping cards. Every new number extends your streak, but flip a number you already have and you bust, losing the lot. Bank early and safe, or keep flipping and risk it all."
 }

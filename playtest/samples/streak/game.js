@@ -307,7 +307,10 @@ function createGame(Table, root) {
 
     // Every player on screen at once, at any table size: nobody scrolls to find out
     // who is about to bust. Five or six get tighter rows; seven or eight get one line each.
-    const density = v.players.length >= 7 ? ' dense xdense' : v.players.length >= 5 ? ' dense' : '';
+    // Nine to sixteen: the same one line, packed tighter (crowd), and the sheets that list
+    // everyone — the target picker, the round recap — go two-up or compact to match.
+    const crowd = v.players.length > 8;
+    const density = crowd ? ' dense xdense crowd' : v.players.length >= 7 ? ' dense xdense' : v.players.length >= 5 ? ' dense' : '';
     let h = `<div class="hdr"><span class="brand">STREAK</span>
       <span class="roundlbl">Round ${v.round}</span>
       <span class="deckcount ${v.deckLeft <= 12 ? 'low' : ''}" title="cards left before the deck reshuffles">🎴 ${v.deckLeft}</span>
@@ -333,7 +336,7 @@ function createGame(Table, root) {
       seenSave[p.id] = p.hasSave;
       // The one-line version's status: an icon, not a sentence.
       const short = p.status==='busted' ? '💥' : p.status==='frozen' ? '🧊' : p.status==='stayed' ? '🏦'
-                  : p.roundPts ? '+'+p.roundPts : '';
+                  : p.roundPts && !crowd ? '+'+p.roundPts : '';   // crowded: the cards say it
       h += `<div class="prow ${p.status} ${p.id===v.turn?'active-turn':''} ${mine?'me-row':''}${justBusted?' shake':''}${justFrozen?' freezeflash':''}">
         <div class="top"><span class="pemoji">${p.emoji}</span><span class="who">${esc(p.name)}</span>
           ${mine?'<span class="you">YOU</span>':''}
@@ -366,9 +369,9 @@ function createGame(Table, root) {
       let btns = '';
       v.pending.eligible.forEach(id => {
         const p = v.players.find(x=>x.id===id);
-        btns += `<button data-act="target" data-id="${id}">${p.emoji} ${esc(p.name)}${id===MY?' (you)':''}</button>`;
+        btns += `<button data-act="target" data-id="${id}"><span class="bname">${p.emoji} ${esc(p.name)}${id===MY?' (you)':''}</span></button>`;
       });
-      h += `<div class="overlay"><div class="sheet">
+      h += `<div class="overlay"><div class="sheet${crowd ? ' crowd' : ''}">
         <h2 class="gold">${label(v.pending.action)}</h2>
         <p class="sub">Choose who gets it:</p>
         <div class="rowbtns">${btns}</div></div></div>`;
@@ -378,13 +381,13 @@ function createGame(Table, root) {
       let rows = '';
       ranked.forEach(p => {
         rows += `<div class="score-row">
-          <span>${p.emoji} ${esc(p.name)}</span>
+          <span class="sname">${p.emoji} ${esc(p.name)}</span>
           <span class="pts">+${(p.lastRound??0)} · <b>${p.total}</b></span></div>`;
       });
       const cta = Table.isHost
         ? `<button data-act="next" class="primary cta" style="width:100%">Next Round</button>`
         : `<span class="wait">Waiting for the host…</span>`;
-      h += `<div class="overlay"><div class="sheet">
+      h += `<div class="overlay"><div class="sheet${crowd ? ' crowd' : ''}">
         <h2>Round ${v.round} complete</h2>
         <p class="sub">Running totals</p>
         ${rows}${cta}</div></div>`;

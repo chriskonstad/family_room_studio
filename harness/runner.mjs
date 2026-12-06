@@ -434,8 +434,10 @@ export async function runGame(opts = {}) {
   const roster = Array.isArray(opts.players) ? opts.players
     : Array.from({ length: count }, (_, i) => ({
         teamId: assignTeam(i),
-        id: 'p' + i, name: ['Ava', 'Ben', 'Cal', 'Dee', 'Eli', 'Fay', 'Gus', 'Hal'][i] || ('P' + i),
-        emoji: ['🦊', '🐙', '🐸', '🦉', '🐝', '🦄', '🐳', '🦁'][i] || '🎲'
+        id: 'p' + i, name: ['Ava', 'Ben', 'Cal', 'Dee', 'Eli', 'Fay', 'Gus', 'Hal',
+               'Ivy', 'Jon', 'Kit', 'Lou', 'Max', 'Nia', 'Oz', 'Pia'][i] || ('P' + i),
+        emoji: ['🦊', '🐙', '🐸', '🦉', '🐝', '🦄', '🐳', '🦁',
+                '🐼', '🐨', '🐯', '🐰', '🦒', '🐧', '🦖', '🐞'][i] || '🎲'
       }));
   const clock = virtualClock();
   const log = [];

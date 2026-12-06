@@ -1,11 +1,11 @@
 {
   "id": "com.chris.fishbowl",
-  "version": "1.4.3",
+  "version": "1.5.0",
   "name": "FISHBOWL",
   "entry": "index.html",
   "iconEmoji": "🐟",
   "minPlayers": 4,
-  "maxPlayers": 10,
+  "maxPlayers": 16,
   "teams": "required",
   "author": "Chris",
   "description": "Teams race to pull phrases from a shared bowl across three rounds with the same phrases each time: describe it freely, then act it out, then get it across in a single word.",

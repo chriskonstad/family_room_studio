@@ -171,7 +171,7 @@ function secretWatch(table) {
  */
 export async function playOne(game, {
   seed = 1, players = 3, hostile = false, pause = false, ui = false,
-  reconnect = false, screens, toggleScreen = false, maxTurns = 4000, verbose = false,
+  reconnect = false, screens, toggleScreen = false, maxTurns = null, verbose = false,
   bot = null, invariants = null, observe = null, reconnectIgnore = [], onBoot = null
 } = {}) {
   const r = rng(seed);
@@ -189,6 +189,9 @@ export async function playOne(game, {
 
   if (onBoot) onBoot(table);
   const ids = table.players;
+  // 500 turns a seat, never under 4000: FISHBOWL's bowl holds every player's phrases,
+  // so a 16-seat game is honestly twice as long as an 8-seat one, not stuck.
+  if (maxTurns == null) maxTurns = 500 * Math.max(8, ids.length);
   // What this bundle can be sent. FR.host knows its own intent table; reading it out of
   // the source with a regex is the fallback for a game that isn't built on it.
   const declared = table.intents();
@@ -711,7 +714,9 @@ export async function playtest(game, opts = {}) {
   // minimum and maximum counts (2-player edge cases, 8-player elimination order), and
   // always booting 3 phones meant those paths were never walked. The runner clamps to
   // the bundle's own min/max, so an out-of-range count just tests the nearest edge.
-  const SWEEP = [3, 2, 4, 6, 8];
+  // The last entry is "as many as the game seats" (the runner clamps to maxPlayers):
+  // 8 for most games, exactly as before, and 16 for the ones that seat sixteen.
+  const SWEEP = [3, 2, 4, 6, 99];
 
   /* Every mode a batch rotates through must actually HAPPEN in it. A pause or a drop is
    * scheduled for a seeded turn, and a game that ends first never meets it — the run
@@ -723,7 +728,7 @@ export async function playtest(game, opts = {}) {
 
   for (let i = 0; i < games; i++) {
     const seed = first + i;
-    const players = opts.players || SWEEP[i % SWEEP.length];
+    const players = opts.players || Math.min(SWEEP[i % SWEEP.length], (manifest && manifest.maxPlayers) || 8);
     const modes = modesFor(i, opts, manifest);
     const run = { ...opts, ...modes, seed, players };
     const res = await playOne(game, run);

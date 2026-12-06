@@ -41,6 +41,15 @@
   /* While bidding, everyone else's dice are face down: a row of "?" says no more than
      "5 dice" already does, so a full table drops it and keeps the room for the controls. */
   .table.many .seat.compact .pips{display:none}
+  /* Nine to sixteen: one line a seat (see crowded() in game.js). */
+  .table.crowd{gap:3px 6px}
+  .table.crowd .seat{display:flex; align-items:center; gap:4px; min-height:0; height:26px; padding:0 6px; border-radius:6px}
+  .table.crowd .emo{flex:none; font-size:13px}
+  .table.crowd .name{flex:1 1 auto; min-width:0; font-weight:800; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .table.crowd .pips{flex:none; flex-wrap:nowrap; margin:0; min-height:0; gap:2px}
+  .table.crowd .die{width:15px; height:18px; font-size:11px; border-radius:4px; box-shadow:none}
+  .table.crowd .die.wild{box-shadow:inset 0 0 0 1px #f5d58a}
+  .table.crowd .dice-left{flex:none; margin-left:0; font-size:11px}
   .seat{min-width:0; min-height:82px; border:1px solid rgba(247,241,230,.15); border-radius:8px; padding:9px; background:rgba(7,23,19,.38)}
   .seat.me{background:rgba(220,168,63,.14); border-color:rgba(220,168,63,.55)}
   .seat.turn{box-shadow:0 0 0 2px rgba(220,168,63,.75) inset}
