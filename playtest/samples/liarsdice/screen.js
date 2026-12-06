@@ -8,7 +8,8 @@
  *
  * Also on the table: the bid in play as a real die, whose turn it is, and what
  * the odds say — with ones wild, a third of the dice in play match any face
- * from two to six, so "about 27 of 80" tells the room whether 30 is brave.
+ * from two to six, so "about 27 of 80" sits under the bid in plain grey. It is
+ * never coloured as a warning: whether 30 is brave is the room's call.
  *
  * Pure JS, no DOM — this runs under JavaScriptCore on tvOS.
  */
@@ -141,8 +142,8 @@ function createScreen(Table, screen) {
     var line = bid
       ? 'odds say about ' + expect + ' of ' + total + ' dice match'
       : 'about ' + expect + ' of ' + total + ' dice match any face (ones wild)';
-    var colour = bid && bid.qty > expect ? RED : MUTED;
-    text(ctx, line, box.cx, box.y + box.h * 0.88, box.w * 0.95, Math.min(box.w, box.h) * 0.05, colour, 'center');
+    // Information, never a verdict: a bid over the odds is a move, not a mistake.
+    text(ctx, line, box.cx, box.y + box.h * 0.88, box.w * 0.95, Math.min(box.w, box.h) * 0.05, MUTED, 'center');
   }
 
   /* ---------------------------------------------------------- the seats --- */
