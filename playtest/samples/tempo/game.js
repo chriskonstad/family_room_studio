@@ -129,10 +129,14 @@ function createGame(Table, root) {
     }
     return false;
   }
+  function rankedOrder(v) {
+    return v.order.slice().sort((a, b) =>
+      ((v.scores[b] || 0) - (v.scores[a] || 0)) || (v.order.indexOf(a) - v.order.indexOf(b)));
+  }
   function updateScoreStrip() {
     const el = root.querySelector('.scores');
     if (!el || !view) return;
-    el.innerHTML = view.order.map(id =>
+    el.innerHTML = rankedOrder(view).map(id =>
       `<span class="sc">${view.emojis[id]} <b>${view.scores[id]||0}</b>${view.finished[id]?' ✓':''}</span>`).join('');
   }
 
@@ -291,7 +295,7 @@ function createGame(Table, root) {
     if (!view) { root.innerHTML = '<div class="big"><span class="wait">Tuning up…</span></div>'; return; }
     const v = view;
     let h = `<div class="hdr"><span class="brand">TEMPO</span><span class="sub">60-second track</span></div>`;
-    h += `<div class="scores">` + v.order.map(id =>
+    h += `<div class="scores">` + rankedOrder(v).map(id =>
       `<span class="sc">${v.emojis[id]} <b>${v.scores[id]||0}</b>${v.finished[id]?' ✓':''}</span>`).join('') + `</div>`;
 
     if (v.phase === 'ready') {

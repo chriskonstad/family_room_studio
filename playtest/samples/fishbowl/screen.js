@@ -52,8 +52,15 @@ function createScreen(Table, screen) {
   }
 
   function drawTeams(ctx, b, v, now) {
-    var teams = v.teams || [];
-    if (!teams.length) return;
+    var raw = v.teams || [];
+    if (!raw.length) return;
+    var idx = {};
+    for (var k = 0; k < raw.length; k++) idx[raw[k].id] = k;
+    // Live team ranking: leader on top, ties broken by original team order.
+    var teams = raw.slice().sort(function (a, c) {
+      var ds = (c.score || 0) - (a.score || 0);
+      return ds !== 0 ? ds : idx[a.id] - idx[c.id];
+    });
     var ys = b.rows(teams.length, b.u(0.04));
     var rowH = (b.h - b.u(0.08)) / teams.length;
     var x = b.x, w = b.w;
@@ -61,16 +68,18 @@ function createScreen(Table, screen) {
     for (var i = 0; i < teams.length; i++) {
       var t = teams[i], y = ys[i], active = v.activeTeamId === t.id;
       var hit = motion.pulse('score' + t.id, t.score, now, 700);
+      var moved = motion.pulse('rk' + t.id, i, now, 650);
       var shown = motion.follow('shown' + t.id, t.score, 0.16, screen.dt);
 
-      // The active team's row lifts; a team that just scored flashes.
+      // The active team's row lifts; a team that just scored or climbed flashes.
       ctx.fillStyle = active ? 'rgba(246,241,230,0.12)' : 'rgba(0,0,0,0.18)';
       ctx.beginPath();
       ctx.roundRect(x, y - rowH * 0.38, w, rowH * 0.76, b.u(0.02));
       ctx.fill();
 
-      if (hit > 0) {
-        ctx.globalAlpha = hit * 0.5;
+      var flash = Math.max(hit, moved * 0.6);
+      if (flash > 0) {
+        ctx.globalAlpha = flash * 0.5;
         ctx.fillStyle = t.color || '#ffd166';
         ctx.beginPath();
         ctx.roundRect(x, y - rowH * 0.38, w, rowH * 0.76, b.u(0.02));

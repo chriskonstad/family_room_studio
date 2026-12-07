@@ -228,7 +228,11 @@ function createGame(Table, root) {
 
   // ---------- rendering ----------
   const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-  const teamBar = () => `<div class="scorebar">` + view.teams.map(t =>
+  const rankedTeams = () => {
+    const idx = Object.fromEntries(view.teams.map((t, i) => [t.id, i]));
+    return view.teams.slice().sort((a, b) => ((b.score || 0) - (a.score || 0)) || (idx[a.id] - idx[b.id]));
+  };
+  const teamBar = () => `<div class="scorebar">` + rankedTeams().map(t =>
     `<div class="tscore ${t.id===view.activeTeamId?'active':''}" style="background:${t.color}">
       <span class="n">${esc(t.name.replace(' Team',''))}</span><span class="s">${t.score}</span></div>`).join('') + `</div>`;
 

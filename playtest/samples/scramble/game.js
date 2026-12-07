@@ -120,14 +120,17 @@ function createGame(Table, root) {
       phase: 'setup', round: 0, rounds: ROUNDS,
       theme: 'none',
       seats: players.map(p => p.id),
-      names: {}, emojis: {}, totals: {}, counts: {}, done: {},
+      names: {}, emojis: {}, totals: {}, counts: {}, done: {}, roundHistory: {},
       grid: [], possible: 0, themeOnGrid: 0, secondsLeft: READY_SECONDS,
       rows: null, points: null, revealed: 0, totalRows: 0
     };
     // G.seats is the roster FR.host refuses strangers against. It is set once: the
     // shell keeps everyone seated for the whole game (a dropped phone pauses the
     // table; it never leaves it).
-    players.forEach(p => { G.names[p.id] = p.name; G.emojis[p.id] = p.emoji; G.totals[p.id] = 0; });
+    players.forEach(p => {
+      G.names[p.id] = p.name; G.emojis[p.id] = p.emoji;
+      G.totals[p.id] = 0; G.roundHistory[p.id] = [];
+    });
     rollGrid();                       // and every seat's word count and "done" with it
   }
 
@@ -297,8 +300,18 @@ function createGame(Table, root) {
     while (revealNext()) { /* keep going */ }
   }
 
+  function recordRoundHistory() {
+    if (!G.points) return;
+    G.seats.forEach(id => {
+      if ((G.roundHistory[id] || []).length <= G.round) {
+        (G.roundHistory[id] || (G.roundHistory[id] = [])).push(G.points[id] || 0);
+      }
+    });
+  }
+
   function nextRound() {
     revealAll();                        // never advance past unawarded points
+    recordRoundHistory();
     if (G.round + 1 >= ROUNDS) return finish();
     G.round++;
     G.rows = null; G.points = null; G.revealed = 0; G.totalRows = 0;
@@ -311,12 +324,18 @@ function createGame(Table, root) {
   function finish() {
     if (ended) return;
     ended = true;
+    recordRoundHistory();
     G.phase = 'gameOver';
     timer.cancelAll();                 // nothing ticks under the results screen
     const scores = {};
     G.seats.forEach(id => { scores[id] = G.totals[id] || 0; });
     const result = FR.standings.byScore(scores, {
-      detail: (id, n) => n + (n === 1 ? ' point' : ' points')
+      detail: (id, n) => {
+        const hist = G.roundHistory[id] || [];
+        return hist.length > 1
+          ? hist.map((p, idx) => 'R' + (idx + 1) + ' +' + p).join(' · ')
+          : n + (n === 1 ? ' point' : ' points');
+      }
     });
     syncAll();
     Table.endGame({
@@ -931,10 +950,14 @@ function createGame(Table, root) {
       // Nobody hurries the reading: the button exists only for the pause after it.
       const next = root.querySelector('#next');
       if (next) { next.disabled = reading; next.style.visibility = reading ? 'hidden' : ''; }
+      const myRound = (v.points && v.points[MY]) || 0;
+      const myTotal = (v.totals && v.totals[MY]) || 0;
       scored.innerHTML =
         '<div class="big">' + (reading ? 'Reading the round out…' : 'Round scored') + '</div>' +
         '<div class="hint">' + (v.totalRows
-          ? (reading ? v.revealed + ' of ' + v.totalRows : 'the screen has the scores')
+          ? (reading
+              ? v.revealed + ' of ' + v.totalRows + (myRound ? ' · +' + myRound + ' so far' : '')
+              : '+' + myRound + ' this round · ' + myTotal + ' total')
           : 'nobody found a thing') + '</div>';
     }
 

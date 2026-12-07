@@ -317,7 +317,7 @@ function createScreen(Table, screen) {
       var id = seats[i], n = (v.totals || {})[id] || 0;
       if (!best || n > best.n) best = { id: id, n: n };
     }
-    if (motion.pulse('win', best ? best.id : '-', now, 1) > 0.99) {
+    if (motion.once('win')) {
       motion.burst(box.cx, box.y + box.h * 0.4, {
         count: 90, speed: 420, life: 2600, size: b.u(0.018),
         colors: [GOLD, HOT, GOOD, SPARK]
@@ -332,18 +332,60 @@ function createScreen(Table, screen) {
 
   /* --------------------------------------------------------- the people --- */
 
+  function isScoredPhase(v) {
+    return v.phase === 'tally' || v.phase === 'gameOver';
+  }
+
+  /* Live leaderboard ordering:
+   * - During `round`, sort by word count so you can watch who's finding words climb.
+   * - During `tally` and `gameOver`, sort live by running total (tie-break by this
+   *   round's points, then seat order) so the table shuffles word-by-word as points land. */
+  function rankedSeats(v) {
+    var seats = (v.seats || []).slice();
+    if (v.phase === 'setup' || v.phase === 'ready') return seats;
+    var index = {};
+    for (var i = 0; i < seats.length; i++) index[seats[i]] = i;
+    if (isScoredPhase(v)) {
+      var totals = v.totals || {}, pts = v.points || {};
+      seats.sort(function (a, b) {
+        var dt = (totals[b] || 0) - (totals[a] || 0);
+        if (dt !== 0) return dt;
+        var dp = (pts[b] || 0) - (pts[a] || 0);
+        if (dp !== 0) return dp;
+        return index[a] - index[b];
+      });
+    } else {
+      var counts = v.counts || {};
+      seats.sort(function (a, b) {
+        var dc = (counts[b] || 0) - (counts[a] || 0);
+        if (dc !== 0) return dc;
+        return index[a] - index[b];
+      });
+    }
+    return seats;
+  }
+
   /* What a name is worth looking at right now.
    *
    * During a round that is a WORD COUNT and nothing else. Scores do not exist on
    * this screen while the clock is running — not hidden, not greyed out: the host
-   * does not send them, so there is nothing here to show. Knowing Ava has eleven
-   * words and you have four is the right amount of pressure; knowing she is nine
-   * points ahead would just tell you to give up. */
+   * does not send them, so there is nothing here to show. During the reveal and at
+   * game over, both the running total AND this round's points are shown. */
   function cellValue(v, id) {
-    if (v.phase === 'round' || v.phase === 'ready') {
-      return String((v.counts || {})[id] || 0) + ((v.done || {})[id] ? ' ✓' : '');
+    if (!isScoredPhase(v)) {
+      motion.set('r' + id, 0);
+      if (v.phase === 'round' || v.phase === 'ready') {
+        return String((v.counts || {})[id] || 0) + ((v.done || {})[id] ? ' ✓' : '');
+      }
+      return '';
     }
     return String(Math.round(motion.follow('t' + id, (v.totals || {})[id] || 0, 0.22, screen.dt)));
+  }
+
+  function roundDeltaText(v, id) {
+    if (!isScoredPhase(v)) return '';
+    var r = Math.round(motion.follow('r' + id, (v.points || {})[id] || 0, 0.25, screen.dt));
+    return '+' + r;
   }
 
   /** Did the word being read out just pay this person? */
@@ -360,13 +402,13 @@ function createScreen(Table, screen) {
     return (emoji ? emoji + ' ' : '') + name;
   }
 
-  /* Everyone is on the board for the scoring, in seat order so nobody has to
-   * find themselves again between words. */
-  function highlight(v, id, now) {
+  /* Highlight when a word pays this seat, their value ticks up, or their rank shifts. */
+  function highlight(v, id, rank, now) {
     var paid = v.phase === 'tally' && justPaid(v, id);
     var hit = motion.pulse('p' + id, cellValue(v, id), now, 600);
+    var moved = motion.pulse('rk' + id, rank, now, 650);
     if (paid) return PAID_TINT;
-    if (hit > 0) return HIT_TINT;
+    if (hit > 0 || moved > 0) return HIT_TINT;
     return SEAT_TINT;
   }
 
@@ -376,8 +418,10 @@ function createScreen(Table, screen) {
 
   /** A TV is wide: the table goes down the right-hand side. */
   function drawPeopleColumn(ctx, box, v, now) {
-    var seats = v.seats || [];
+    var seats = rankedSeats(v);
     if (!seats.length) return;
+    var scored = isScoredPhase(v);
+    var showRank = scored || v.phase === 'round';
     var cols = seatLines(v), perCol = Math.ceil(seats.length / cols);
     var gap = cols > 1 ? box.w * 0.03 : 0;
     var colW = (box.w - gap * (cols - 1)) / cols;
@@ -387,32 +431,69 @@ function createScreen(Table, screen) {
       var id = seats[i];
       var x = box.x + (colW + gap) * Math.floor(i / perCol);
       var y = top + rowH * (i % perCol);
-      panel(ctx, x, y + rowH * 0.08, colW, rowH * 0.84, rowH * 0.18, highlight(v, id, now));
-      fitted(ctx, shortName(v, id), colW * 0.62, rowH * 0.34,
-             x + colW * 0.06, y + rowH * 0.5, INK, 'left', 'middle');
-      fitted(ctx, cellValue(v, id), colW * 0.3, rowH * 0.4,
-             x + colW * 0.94, y + rowH * 0.5,
-             justPaid(v, id) && v.phase === 'tally' ? GOOD : INK, 'right', 'middle');
+      var midY = y + rowH * 0.5;
+      var paid = justPaid(v, id) && v.phase === 'tally';
+      var leader = i === 0 && scored && ((v.totals || {})[id] || 0) > 0;
+      panel(ctx, x, y + rowH * 0.08, colW, rowH * 0.84, rowH * 0.18, highlight(v, id, i, now));
+
+      if (showRank) {
+        fitted(ctx, String(i + 1), colW * 0.09, rowH * 0.30,
+               x + colW * 0.04, midY, leader ? GOLD : DIM, 'left', 'middle');
+      }
+      var nameX = showRank ? x + colW * 0.15 : x + colW * 0.06;
+      var nameW = scored ? colW * 0.43 : (showRank ? colW * 0.54 : colW * 0.62);
+      fitted(ctx, shortName(v, id), nameW, rowH * 0.32, nameX, midY, INK, 'left', 'middle');
+
+      if (scored) {
+        var rPts = (v.points || {})[id] || 0;
+        fitted(ctx, roundDeltaText(v, id), colW * 0.17, rowH * 0.28,
+               x + colW * 0.77, midY, rPts > 0 ? GOOD : DIM, 'right', 'middle');
+        fitted(ctx, cellValue(v, id), colW * 0.17, rowH * 0.38,
+               x + colW * 0.96, midY, paid ? GOOD : (leader ? GOLD : INK), 'right', 'middle');
+      } else {
+        var val = cellValue(v, id);
+        if (val) {
+          fitted(ctx, val, colW * 0.24, rowH * 0.38,
+                 x + colW * 0.95, midY, INK, 'right', 'middle');
+        }
+      }
     }
   }
 
   /** An iPad stood up is tall: the table goes along the bottom instead. */
   function drawPeopleStrip(ctx, box, v, now) {
-    var seats = v.seats || [];
+    var seats = rankedSeats(v);
     if (!seats.length) return;
+    var scored = isScoredPhase(v);
+    var showRank = scored || v.phase === 'round';
     var rows = seatLines(v), perRow = Math.ceil(seats.length / rows);
     var colW = box.w / perRow, rowH = box.h / rows;
     for (var i = 0; i < seats.length; i++) {
       var id = seats[i];
       var x = box.x + colW * (i % perRow);
       var y = box.y + rowH * Math.floor(i / perRow);
-      panel(ctx, x + colW * 0.05, y + rowH * 0.1, colW * 0.9, rowH * 0.8, colW * 0.12,
-            highlight(v, id, now));
-      fitted(ctx, shortName(v, id), colW * 0.82, rowH * 0.22,
-             x + colW / 2, y + rowH * 0.34, INK, 'center', 'middle');
-      fitted(ctx, cellValue(v, id), colW * 0.82, rowH * 0.34,
-             x + colW / 2, y + rowH * 0.68,
-             justPaid(v, id) && v.phase === 'tally' ? GOOD : INK, 'center', 'middle');
+      var paid = justPaid(v, id) && v.phase === 'tally';
+      var leader = i === 0 && scored && ((v.totals || {})[id] || 0) > 0;
+      panel(ctx, x + colW * 0.05, y + rowH * 0.08, colW * 0.9, rowH * 0.84, colW * 0.12,
+            highlight(v, id, i, now));
+      var label = (showRank ? (i + 1) + ' ' : '') + shortName(v, id);
+      if (scored) {
+        var rPts = (v.points || {})[id] || 0;
+        fitted(ctx, label, colW * 0.82, rowH * 0.19,
+               x + colW / 2, y + rowH * 0.27, leader ? GOLD : INK, 'center', 'middle');
+        fitted(ctx, cellValue(v, id), colW * 0.82, rowH * 0.24,
+               x + colW / 2, y + rowH * 0.55, paid ? GOOD : (leader ? GOLD : INK), 'center', 'middle');
+        fitted(ctx, roundDeltaText(v, id), colW * 0.82, rowH * 0.15,
+               x + colW / 2, y + rowH * 0.79, rPts > 0 ? GOOD : DIM, 'center', 'middle');
+      } else {
+        fitted(ctx, label, colW * 0.82, rowH * 0.22,
+               x + colW / 2, y + rowH * 0.34, INK, 'center', 'middle');
+        var val = cellValue(v, id);
+        if (val) {
+          fitted(ctx, val, colW * 0.82, rowH * 0.34,
+                 x + colW / 2, y + rowH * 0.68, INK, 'center', 'middle');
+        }
+      }
     }
   }
 

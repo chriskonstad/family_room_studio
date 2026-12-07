@@ -222,9 +222,11 @@ function createGame(Table, root) {
 
     // Every plate and your whole hand on screen at once — no scrolling to see what
     // the next player is collecting. Four or more players get a line each.
+    const ranked = v.order.slice().sort((a, b) =>
+      ((v.totals[b] || 0) - (v.totals[a] || 0)) || (v.order.indexOf(a) - v.order.indexOf(b)));
     const dense = v.order.length >= 4;
     h += `<div class="plates${dense ? ' dense' : ''}">`;
-    v.order.forEach(id => {
+    ranked.forEach(id => {
       h += `<div class="prow ${id===MY?'me':''}" data-pid="${id}">
         <div class="top"><span>${v.emojis[id]}</span><span class="who">${esc(v.names[id])}</span>
           ${v.phase==='drafting' ? (v.pickedFlags[id] ? `<span class="picked">${dense ? '✓' : '✓ picked'}</span>` : `<span class="picked" style="opacity:.35">${dense ? '…' : 'choosing…'}</span>`) : ''}
@@ -248,7 +250,7 @@ function createGame(Table, root) {
         : `<button class="primary" data-act="pick" ${sel==null?'disabled':''}>Take it</button>`;
       h += `</div>`;
     } else if (v.phase === 'roundEnd') {
-      let rows = v.order.map(id => `<div class="srow"><span>${v.emojis[id]} ${esc(v.names[id])}</span>
+      let rows = ranked.map(id => `<div class="srow"><span>${v.emojis[id]} ${esc(v.names[id])}</span>
         <span>+${v.lastRound[id]} → <b>${v.totals[id]}</b></span></div>`).join('');
       const cta = Table.isHost ? `<button class="primary cta" data-act="next">Next round</button>`
                                : `<span class="wait">Waiting for the host…</span>`;

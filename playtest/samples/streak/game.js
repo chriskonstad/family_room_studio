@@ -317,7 +317,12 @@ function createGame(Table, root) {
       <span class="goal">first to 200</span></div>
       <div class="banner${bannerCls}">${esc(v.banner||'')}</div><div class="board${density}">`;
 
-    v.players.forEach(p => {
+    const seatIndex = Object.fromEntries(v.players.map((p, i) => [p.id, i]));
+    const livePlayers = v.players.slice().sort((a, b) =>
+      ((b.total || 0) - (a.total || 0))
+      || ((b.roundPts || 0) - (a.roundPts || 0))
+      || (seatIndex[a.id] - seatIndex[b.id]));
+    livePlayers.forEach(p => {
       const mine = p.id===MY;
       const state = p.status==='busted' ? `<span class="st bust">💥 BUST — double ${p.bust!=null?p.bust:''}</span>`
                   : p.status==='frozen' ? '<span class="st frozen">🧊 FROZEN</span>'

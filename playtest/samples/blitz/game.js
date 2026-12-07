@@ -13,7 +13,10 @@
 
   function render() {
     const el = document.getElementById('scores');
-    el.innerHTML = roster.map(p =>
+    const idx = Object.fromEntries(roster.map((p, i) => [p.id, i]));
+    const ranked = roster.slice().sort((a, b) =>
+      ((scores[b.id] || 0) - (scores[a.id] || 0)) || (idx[a.id] - idx[b.id]));
+    el.innerHTML = ranked.map(p =>
       `<div class="row ${p.id === winner ? 'win' : ''}">${p.emoji} ${p.name}` +
       `${p.id === Table.me.id ? ' (you)' : ''}<b>${scores[p.id] || 0}</b></div>`
     ).join('');

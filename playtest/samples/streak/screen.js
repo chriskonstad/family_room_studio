@@ -87,7 +87,7 @@ function createScreen(Table, screen) {
     return { t: p.roundPts ? '+' + p.roundPts : '', c: INK };
   }
 
-  function drawRow(ctx, p, x, y, w, h, v, now) {
+  function drawRow(ctx, p, rank, x, y, w, h, v, now) {
     var between = v.phase !== 'playing';
     var turn = between ? p.id === v.winner : p.id === v.turn;   // gold: who is up, or who won
     var fill = p.status === 'busted' && !between ? 'rgba(217,105,92,0.20)'
@@ -95,9 +95,15 @@ function createScreen(Table, screen) {
              : turn ? PANEL_LIT : PANEL;
     var r = h * 0.16, pad = h * 0.12;
     var bustHit = motion.pulse('bust' + p.id, p.status === 'busted' ? p.bust : null, now, 700);
+    var rankHit = motion.pulse('rk' + p.id, rank, now, 650);
 
     ctx.globalAlpha = p.status === 'stayed' && !between ? 0.72 : 1;
     panel(ctx, x, y + pad / 2, w, h - pad, r, fill);
+    if (rankHit > 0) {
+      ctx.globalAlpha = rankHit * 0.22;
+      panel(ctx, x, y + pad / 2, w, h - pad, r, GOLD);
+      ctx.globalAlpha = p.status === 'stayed' && !between ? 0.72 : 1;
+    }
     if (bustHit > 0) {
       ctx.globalAlpha = bustHit * 0.45;
       panel(ctx, x, y + pad / 2, w, h - pad, r, DANGER);
@@ -127,8 +133,18 @@ function createScreen(Table, screen) {
   }
 
   function drawBoard(ctx, box, v, now) {
-    var players = (v.players || []).slice();
-    if (v.phase !== 'playing') players.sort(function (a, b) { return (b.total || 0) - (a.total || 0); });
+    var raw = v.players || [];
+    var idx = {};
+    for (var k = 0; k < raw.length; k++) idx[raw[k].id] = k;
+    // Live leaderboard order in every phase: leader on top, ties broken by
+    // live round points then original seat order.
+    var players = raw.slice().sort(function (a, b) {
+      var dt = (b.total || 0) - (a.total || 0);
+      if (dt !== 0) return dt;
+      var dr = (b.roundPts || 0) - (a.roundPts || 0);
+      if (dr !== 0) return dr;
+      return idx[a.id] - idx[b.id];
+    });
     if (!players.length) return;
     var cols = players.length > 8 && !box.portrait ? 2 : 1;
     var perCol = Math.ceil(players.length / cols);
@@ -138,7 +154,7 @@ function createScreen(Table, screen) {
     var top = box.y + (box.h - rowH * perCol) / 2;
     for (var i = 0; i < players.length; i++) {
       var c = Math.floor(i / perCol), r = i % perCol;
-      drawRow(ctx, players[i], box.x + c * (colW + gap), top + r * rowH, colW, rowH, v, now);
+      drawRow(ctx, players[i], i, box.x + c * (colW + gap), top + r * rowH, colW, rowH, v, now);
     }
   }
 
