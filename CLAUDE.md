@@ -11,7 +11,7 @@ here needs Xcode, a simulator, or a Mac.
 ```sh
 npm ci && npx playwright-core install webkit   # once: the phone layout check needs WebKit
 node check.mjs                                  # before every commit; CI runs exactly this
-node check.mjs --quick                          # while iterating (skips phones + mutants)
+node check.mjs --quick                          # while iterating (skips phone layouts)
 ```
 
 A game change is done when `node check.mjs` is green. Everything below is ENFORCED
@@ -22,6 +22,7 @@ by it — you do not have to remember these, but you do have to satisfy them:
 | Bump `manifest.json` version on any change to what ships | `harness/bumps.mjs` (vs. the base branch) |
 | No `Table.onPlayerLeave` / `onPlayerJoin` / `hello` resync in a game | `validate.mjs --strict` |
 | Never throws · always finishes · `endGame` once · no timers left armed | `harness/playtest.mjs` |
+| A pure core (`FR.defineGame`) is pure, deterministic, has no dead ends, ends well, addresses its effects, and keeps its `explore.mjs` invariant — in every state of a bounded exhaustive walk AND of random whole games; a complete walk proves it can always finish | `harness/explore.mjs` |
 | Same seed replays move for move; a pause changes nothing but timing | playtest (determinism + pause twin) |
 | A refused intent changes nothing | playtest `--hostile` |
 | Every control the phone offers sends something the host accepts; whenever the rules allow a move, the screen offers one | playtest `--ui` + every-turn control check |
@@ -29,7 +30,6 @@ by it — you do not have to remember these, but you do have to satisfy them:
 | No phone shows what was sent privately to someone else | playtest (client leak watch) + the game's `invariants.mjs` |
 | Every phone screen fits at six device sizes: nothing clipped, overlapping, under the home bar, smaller than 44pt to tap, or **needing a scroll** | `harness/phone.mjs` (real WebKit) |
 | The TV/iPad screen fits, reads, and never draws anything private | `harness/screen.mjs` (non-interference probe) |
-| The suite still catches the bugs it claims to | `harness/mutants.mjs` |
 
 What check.mjs CANNOT tell you — so a human still should: whether the game is fun,
 whether the pacing feels right, and whether it reads at a glance across a room.
@@ -73,32 +73,39 @@ changed. See `FR-GAME.md`.
 | Path | What |
 |---|---|
 | `sdk/table-sdk.js` | The ONE `Table` implementation, shared verbatim with the iOS shell. Changing it changes every game on every device. |
-| `sdk/fr-game.js` | `FR` — seeded RNG, decks, seats, standings, timers, the `FR.clock` game-time clock, and the `FR.host` intent reducer. `sdk/fr-game.test.mjs` is its suite. |
+| `sdk/fr-game.js` | `FR` — `FR.defineGame`/`FR.mountGame` (every game is a pure core + a thin shell) and what cores are built from: seeded `FR.rng`, `FR.pure.deck`/`.seats` (immutable), `FR.standings`, plus the `FR.timers`/`FR.clock` mountGame runs on. `sdk/fr-game.test.mjs` (building blocks) and `sdk/fr-core.test.mjs` (defineGame/mountGame) are its suites. |
 | `sdk/fr-feel.js` | Animations / haptics / sound. |
 | `sdk/fr-screen.js` | `FRScreen` — the SHARED SCREEN drawing vocabulary (see below). |
 | `harness/runner.mjs` | Boots N virtual phones on a virtual clock and models the shell: star routing, asynchronous in-order delivery, the table-wide pause (held until every absent phone is back), warm/cold reconnects with full history and muted replay. What it deliberately does not model is listed at the top of the file. |
 | `harness/playtest.mjs` | Plays bundles to completion under bots in every mode and asserts the rules above. |
 | `harness/phone.mjs` | Rebuilds each phone, event for event, in real WebKit and measures its layout. |
 | `harness/screen.mjs` | Plays a game and draws its shared screen at six TV/iPad shapes. |
-| `harness/mutants.mjs` | Puts known bugs back on purpose and requires the suite to catch each. |
+| `harness/mutants.mjs` | Opt-in (`node check.mjs --mutants`): puts known bugs back on purpose and requires the suite to catch each. Not part of the gate. |
 | `harness/bumps.mjs` | Version bumps, vs. the base branch. |
 | `playtest/` | The browser Playtest Studio, plus `samples/<key>/` — the game bundles. |
 | `validate.mjs` | Static bundle checks (manifest schema, offline-only, authoring lints). |
 | `conformance/` | The spec both harnesses are held to. |
+| `tla/` | TLA+ specs of TableLink, the session protocol, the pause clock and `FR.mountGame`, model-checked and held to the real Swift and JS by trace conformance (`node tla/run-tla.mjs`, inside check.mjs). A connection/session/pause change is a spec change first — see `tla/README.md`. |
 
 ## Rules for writing or changing a game
 
 1. **Bump `manifest.json` version on ANY change** (enforced). The app replaces
    bundles by version; an unbumped change never reaches phones that already have it.
-2. **All randomness through `FR.rng(Table.seed)`.** Never `Math.random()`.
-3. **Host logic never reads `Date.now()` for elapsed time.** Drive time from
-   `FR.timers`; a pause freezes those and must change nothing but timing.
-4. **Build the host on `FR.host` and declare `options` for every intent that
-   carries arguments** (or `hidden: true` for free text, with a `bot.mjs`). Guards
-   go in `when(ctx)` — it is checked against each concrete option, so `ctx.msg` is
-   always there and legalMoves never offers a move `handle` would refuse. A guard
-   inside `run` that silently ignores a bad intent is a dead button no check can see.
-5. **Name your timers (`FR.timers`) and `cancelAll()` when the game ends.**
+2. **The rules are a pure core: `FR.defineGame`, run by `FR.mountGame`** (enforced
+   by `validate.mjs --strict`). No `Table`, DOM, `Date.now()` or `Math.random()` in
+   the core; randomness is `FR.rng(s.rng)` carried in the state; decks and seats are
+   `FR.pure.deck`/`FR.pure.seats`. See `FR-GAME.md`.
+3. **Timers are declared, not scheduled:** `timers(state)` says what should be
+   running; mountGame arms, re-arms (on key change) and cancels them, and cancels
+   everything at the end. A pause freezes them and must change nothing but timing.
+4. **Declare `options` for every intent that carries arguments** (or `hidden: true`
+   for free text, with a `bot.mjs` and `hiddenMoves`). Guards go in
+   `turn`/`phase`/`host`/`when(ctx)` — checked against each concrete option, so
+   legalMoves never offers a move stepIntent would refuse. A guard inside `step` that
+   silently ignores a bad intent is a dead button no check can see.
+5. **Write `explore.mjs`** — the invariant every reachable state must satisfy — and a
+   whole-game `*.test.mjs` on the core for what no single state shows (fresh shuffles,
+   totals across rounds).
 6. **Don't handle connections** (enforced): see above.
 7. **Nothing on a phone scrolls** (enforced). Design for an iPhone SE (375×603 for
    the game) with the biggest table the manifest allows and the longest names —
@@ -158,7 +165,7 @@ Per-bundle hooks, dropped beside `game.js`:
   syntax.
 
 The playtest also reports intents never legal / never sent across a batch,
-measured against FR.host's own intent table — an untested path, not noise. And
+measured against the core's own intent table — an untested path, not noise. And
 every mode a batch rotates through (pause, reconnect, TV toggle) must actually
 happen in it: a short game that always ends before its pause lands fails the batch.
 

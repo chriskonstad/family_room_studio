@@ -92,9 +92,9 @@ for (const r of report.results) {
   if (!r.ok) console.log(`  ✗ ${r.name}${r.detail ? ' — ' + r.detail : ''}`);
 }
 
-// The library is injected alongside the SDK on both harnesses; if it went missing, games
-// would lose FR.deck/seats/host with no other warning.
-const frOK = vm.runInContext('!!(window.FR && FR.version && FR.rng && FR.seats && FR.host)', sandbox);
+// The library is injected alongside the SDK on both harnesses; if it went missing, every
+// game would lose FR.defineGame/mountGame with no other warning.
+const frOK = vm.runInContext('!!(window.FR && FR.version && FR.rng && FR.pure && FR.defineGame && FR.mountGame)', sandbox);
 if (!frOK) console.log('  ✗ FR game-structure library missing or incomplete');
 
 const label = `${report.pass}/${report.total} checks passed`;

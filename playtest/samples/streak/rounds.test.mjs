@@ -26,12 +26,11 @@ function eq(what, got, want) {
 }
 
 /* Cards in the order they are DRAWN: '5' a number, 'x2', '+4', 'T' Flip Three,
- * 'F' Freeze, 'S' Second Chance. */
-const card = (t) => t === 'x2' ? { k: 'mod', mod: 'x2' }
-  : t[0] === '+' ? { k: 'mod', mod: 'plus', v: Number(t.slice(1)) }
-  : t === 'T' ? { k: 'act', act: 'triple' } : t === 'F' ? { k: 'act', act: 'freeze' }
-  : t === 'S' ? { k: 'act', act: 'save' } : { k: 'num', v: Number(t) };
-const same = (a, b) => a.k === b.k && a.v === b.v && a.mod === b.mod && a.act === b.act;
+ * 'F' Freeze, 'S' Second Chance — as the deck holds them: a number is itself, a
+ * modifier '+4' / 'x2', an action its name. */
+const card = (t) => t === 'T' ? 'triple' : t === 'F' ? 'freeze' : t === 'S' ? 'save'
+  : t === 'x2' || t[0] === '+' ? t : Number(t);
+const same = (a, b) => a === b;
 
 function stacked(draws) {
   return (w) => {

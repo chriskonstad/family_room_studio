@@ -18,7 +18,8 @@ game. A **game** is just a bundle of HTML + JS + assets written against one inje
 | **[FR-GAME.md](FR-GAME.md)** | The `FR` game-structure library — seeded RNG, decks, seats and elimination, standings, timers, and a host reducer that refuses illegal intents. Written for a small model: cheat sheet, per-primitive rules, and a complete 40-line game to copy. |
 | **[sdk/](sdk/)** | The runtimes both harnesses inject: `table-sdk.js` (the ONE `Table` implementation, shared with the iOS shell), `fr-feel.js` (animations/haptics/sound), `fr-game.js` (structure). |
 | **shared screen** | A game may put its public board on an **Apple TV or an iPad** (`sdk/fr-screen.js`, a `screen.js` per bundle) while private hands stay on phones — the screen is fed the host's broadcasts and never a `sendTo`, so the split is routing rather than discipline. `harness/screen.mjs` draws every screen at six shapes and fails on anything clipped, overlapping or leaked. HOLD'EM is the showcase: the felt on the television, your two cards in your hand. |
-| **[harness/](harness/)** | Run real bundles **headless** — N virtual phones, a virtual clock (including `Date`), bots, and a model of the shell — routing, asynchronous delivery, pauses and its connection layer (what it leaves out is listed in `runner.mjs`). `playtest.mjs` fuzzes each game across seeds, table sizes, hostile input, pauses, warm and cold reconnects, real button presses and a TV coming and going. `phone.mjs` rebuilds every phone in **real WebKit** at six device sizes and fails anything clipped, overlapping, under the home bar, too small to tap, or needing a scroll — `--shots` writes a contact sheet of every screen for a human. `mutants.mjs` puts known bugs back on purpose and requires the suite to catch each one. |
+| **[tla/](tla/)** | Formal TLA+ specifications of the shell protocols (`TableLink`, `SessionProtocol`, `PauseClock`, `FRRunner`) verified with `warpspec` (Metal/CUDA GPU or CPU JIT) and held to Swift and JS via `warpspec conform` trace validation. |
+| **[harness/](harness/)** | Run real bundles **headless** — N virtual phones, a virtual clock (including `Date`), bots, and a model of the shell — routing, asynchronous delivery, pauses and its connection layer (what it leaves out is listed in `runner.mjs`). `explore.mjs` walks every reachable state of each game's pure core (`FR.defineGame`). `playtest.mjs` fuzzes each game across seeds, table sizes, hostile input, pauses, warm and cold reconnects, real button presses and a TV coming and going. `phone.mjs` rebuilds every phone in **real WebKit** at six device sizes and fails anything clipped, overlapping, under the home bar, too small to tap, or needing a scroll — `--shots` writes a contact sheet of every screen for a human. `mutants.mjs` is opt-in (`node check.mjs --mutants`) to audit test strength. |
 | **[validate.mjs](validate.mjs)** | Check a bundle (folder or `.zip`) before it goes near a phone: manifest schema, offline-only, no external hosts, viewport, size. |
 | **[playtest/](playtest/)** | The **Playtest Studio** — a zero-dependency web tool that runs your game across multiple simulated players in iPhone-sized frames, with a wire-message log, disconnect testing, hot reload, and one-click **Export .zip**. |
 
@@ -27,17 +28,19 @@ game. A **game** is just a bundle of HTML + JS + assets written against one inje
 ```sh
 npm ci && npx playwright-core install webkit   # once
 node check.mjs            # the gate: run before every commit, CI runs exactly this
-node check.mjs --quick    # while iterating: skips phone layouts and mutants
+node check.mjs --quick    # while iterating: skips phone layouts
+node check.mjs --mutants  # optional: also run mutants for changed games
 ```
 
 Games never handle connections: the shell pauses the table when a phone drops and
 catches it up when it returns — every message, in order, exactly once. Game clocks
 freeze while the table is paused; countdowns anchor to the host's clock (`FR.clock`).
 
-Conformance + the `FR` library suites + strict bundle validation + version bumps +
-a headless bot playtest of every bundle (hostile input, pauses, warm/cold reconnects,
-real button presses) + shared screens + every phone screen in real WebKit + each
-bundle's own tests + mutants proving the suite catches the bugs it claims. Node only
+Conformance + the `FR` library suites + `warpspec` TLA+ model checking & trace
+conformance + strict bundle validation + version bumps + pure-core state-space
+exploration (`explore.mjs`) + a headless bot playtest of every bundle (hostile input,
+pauses, warm/cold reconnects, real button presses) + shared screens + every phone
+screen in real WebKit + each bundle's own tests. Node only
 — no simulator, no Mac (one headless browser for layouts). If this is green, the only
 thing left that a Mac can tell you is how the game *feels*.
 

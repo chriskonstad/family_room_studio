@@ -10,7 +10,8 @@
  * hand a person would, and assert exactly where every chip ends up.
  *
  * The deck is stacked by wrapping FR.rng before the bundle loads (the runner's
- * `beforeGame` hook), so this is the shipped game.js, unmodified, end to end.
+ * `beforeGame` hook), so this is the shipped game.js, unmodified, end to end — the
+ * pure core calls `FR.rng(s.rng)` at every deal, and that is the wrapped one.
  */
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -42,13 +43,17 @@ const C = (str) => str.trim().split(/\s+/).map(t => ({ r: RK[t[0]], s: S[t[1]] }
 /**
  * Stack the deck for successive hands. Each hand is written in DEAL order: two hole
  * cards per seat in seat order, then burn + flop + burn + turn + burn + river.
+ *
+ * The rules are a pure core that carries its random stream IN the state, so every hand
+ * resumes it with a fresh `FR.rng(s.rng)` — the count of shuffles is kept per phone,
+ * across generators, not per generator (which would deal the first hand forever).
  */
 function stacked(...hands) {
   return (w) => {
     const real = w.FR.rng;
+    let n = 0;
     w.FR.rng = (seed) => {
       const r = real(seed);
-      let n = 0;
       r.shuffle = (deck) => {
         const want = C(hands[n++] || '');
         const rest = deck.filter(c => !want.some(x => x.r === c.r && x.s === c.s));
@@ -158,7 +163,7 @@ await test('a split pot gives the odd chip to the first winner left of the butto
 });
 
 await test('after a bust the button moves on one live seat a hand — nobody deals twice', async () => {
-  // Hand 1: p3 shoves, the small blind p1 calls all in with nothing and busts. FR.seats
+  // Hand 1: p3 shoves, the small blind p1 calls all in with nothing and busts. The seats
   // steps its dealer INDEX by one a hand, which landed on p2 for hands 2 AND 3 — p2 dealt
   // twice and p3 and p0 paid the blinds twice running.
   const t = await table({ players: 4 }, 'Kc Qd 7c 2d 9h 8h Ah Ad 3s 4h 5c Js 6d 9c Ts Jd');

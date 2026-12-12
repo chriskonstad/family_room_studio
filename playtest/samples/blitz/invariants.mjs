@@ -7,7 +7,9 @@ const GOAL = 10;
 export default function blitzInvariants({ table, players, done, result }) {
   const seen = table._blitzScores || (table._blitzScores = {});
   for (const id of players) {
-    const v = table.view(id);
+    // FR.mountGame broadcasts { t: 'state', s: publicView }.
+    const msg = table.view(id);
+    const v = msg && msg.s;
     if (!v || !v.scores) continue;
 
     const mine = seen[id] || (seen[id] = {});

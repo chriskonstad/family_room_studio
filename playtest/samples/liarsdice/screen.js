@@ -1,8 +1,8 @@
 /* LIAR'S DICE — the shared screen (Apple TV, an iPad, the Studio frame).
  *
- * Draws the host's broadcast `table` message and nothing else. That message has
- * nobody's dice in it while bidding — a screen is never sent the private `state`
- * each phone gets — so the cups stay shut here by construction. When a bluff is
+ * Draws the host's broadcast `state` (the core's publicView) and nothing else. That
+ * has nobody's dice in it while bidding — a screen is never sent the `private`
+ * hand each phone gets — so the cups stay shut here by construction. When a bluff is
  * called the dice are public, and this is where the room watches them counted:
  * every die turned over, the ones that count lit up, the verdict in the middle.
  *
@@ -18,7 +18,7 @@ function createScreen(Table, screen) {
   var motion = FRScreen.motion();
 
   Table.onMessage(function (_from, msg) {
-    if (msg && msg.t === 'table') view = msg.s;
+    if (msg && msg.t === 'state') view = msg.s;
   });
 
   var BG = '#0f2b24', PANEL = '#173a31', PANEL_LIT = '#21493d', CARD = '#f7f1e6', CARD_INK = '#1b2421';

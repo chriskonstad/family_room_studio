@@ -55,6 +55,20 @@ export function sameIgnoringVersion(a, b) {
   return strip(a) === strip(b);
 }
 
+/** Games with ANY change (code, tests, hooks) since the base branch — what the gate
+ *  runs mutants for. Null when there is no base to compare with. */
+export function changedGames({ base, repo = REPO } = {}) {
+  gitCwd = repo;
+  const ref = baseRef(base);
+  if (!ref) return null;
+  const samples = 'playtest/samples';
+  const files = git('diff', '--name-only', ref, '--', samples).split('\n')
+    .concat(git('ls-files', '--others', '--exclude-standard', '--', samples).split('\n'))
+    .filter(Boolean);
+  return [...new Set(files.map(f => f.split('/')[2]))]
+    .filter(k => k && existsSync(join(repo, samples, k, 'manifest.json'))).sort();
+}
+
 /** `repo` is for the dev kit's own tests, which build a throwaway git history. */
 export function checkBumps({ base, repo = REPO } = {}) {
   gitCwd = repo;

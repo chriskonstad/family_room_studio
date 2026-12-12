@@ -13,17 +13,21 @@ the workflow.
 ## The workflow — follow it in order
 
 1. **Read the closest existing game first** (`tools/playtest/samples/<key>/`). Copy its
-   shape: `manifest.json`, `index.html`, `game.js`, `invariants.mjs`, and a
-   `mutants.mjs`. HOLD'EM is the most complete example; BLITZ the smallest.
-2. **Write the game on `FR.host`** (`tools/FR-GAME.md`). Declare every intent's
-   `options`; put every guard in `when(ctx)` (it sees each concrete option as
-   `ctx.msg`). Seed from `FR.rng(Table.seed)`. Time from `FR.timers`. Countdowns
-   from `FR.clock` — never from `Date.now()` at message arrival: a rebuilt phone
-   receives old messages late and would restart its countdown at the full limit.
-   While a countdown runs, re-send the host's state on a timer (CAPTAIN/LOOKAWAY
-   250ms, MELTDOWN 500ms) — a rebuilt phone counts on from the last `now` in its
-   history, which can be seconds old — and skip the phone's redraw when only `now`
-   changed.
+   shape: `manifest.json`, `index.html`, `game.js`, `explore.mjs`, and
+   `invariants.mjs`. HOLD'EM is the most complete example; BLITZ the smallest.
+2. **Write the rules as a pure core with `FR.defineGame`** (`tools/FR-GAME.md`,
+   "FR.defineGame"; Pass the Bomb is the reference) and mount it with
+   `FR.mountGame(CORE, Table, { onState })`. The core is plain data in, plain data
+   out: randomness carried in the state (`FR.rng(s.rng)` … `s.rng = r.state()`),
+   `FR.pure.deck`/`FR.pure.seats`, timers *declared* by `timers(state)`, holds as
+   `frozen(state)` plus a timer, secrets in `privateView`. Declare every intent's
+   `options`; put every guard in `when(ctx)`. Countdowns: `useClock`/`clockStreamMs`,
+   `now: meta.now` in the public view, phones count down with `ctx.clock` — never
+   from `Date.now()` at message arrival (a rebuilt phone receives old messages late),
+   and skip the phone's redraw when `ctx.isTickOnly`. Then write `explore.mjs`: the
+   `invariant(state)` every reachable state must satisfy — `harness/explore.mjs` walks
+   them all. This is the only way to write a game — `validate.mjs --strict` refuses
+   anything else — and all fourteen are built this way: copy the shape of one.
 3. **Do not write any connection code.** No `onPlayerLeave`, no `onPlayerJoin`, no
    `hello`. The shell pauses the table when anyone drops and catches them up when they
    return — every message, in order, exactly once. The validator rejects it.
@@ -33,18 +37,19 @@ the workflow.
    scores re-derived from public state, secrets that must not reach a phone).
 6. **Write worked examples** for any rule a property can't judge (`*.test.mjs` with a
    stacked deck — see `holdem/hands.test.mjs`, `streak/rounds.test.mjs`).
-7. **Add `mutants.mjs`** — your game's bugs put back on purpose. Every bug you fix
-   gets one. They must all be caught.
-8. **Bump `manifest.json` version.**
-9. **`node tools/check.mjs`** until green. Fix the game, not the harness — unless the
-   harness disagrees with the shell, in which case the harness is wrong.
-10. **Look at it**: `node tools/harness/phone.mjs <key> --shots /tmp/shots` and open
+7. **Bump `manifest.json` version.**
+8. **`node tools/check.mjs`** until green. Fix the game, not the harness — unless the
+   harness disagrees with the shell, in which case the harness is wrong. (Optional: add
+   `mutants.mjs` and run `node tools/check.mjs --mutants` to audit test strength.)
+9. **Look at it**: `node tools/harness/phone.mjs <key> --shots /tmp/shots` and open
     `/tmp/shots/<key>.html` — every phase at every device size, problems outlined.
     That review is the one step no check replaces.
 
 ## Definition of done (all enforced by `node tools/check.mjs`)
 
 - version bumped · validates strict (no connection code, offline only)
+- every reachable state of the pure core checked, and a complete walk proves the
+  game always finishes (`explore.mjs`)
 - plays to a finish under bots: hostile input, pauses, warm and cold reconnects,
   real button presses, TV on/off — never throws, ends once, leaks no timers, replays
   exactly, a pause changes nothing but timing, a refused intent changes nothing
@@ -53,19 +58,21 @@ the workflow.
 - every phone screen fits at six sizes — nothing clipped, overlapping, under the home
   bar, under 44pt, or scrolling (WebKit, `phone.mjs`)
 - the shared screen (if any) fits, reads and draws nothing private (`screen.mjs`)
-- the game's own tests pass and every mutant is caught (`mutants.mjs`)
+- the game's own tests pass (`*.test.mjs`)
 
 Setup once: `cd tools && npm ci && npx playwright-core install webkit`.
-While iterating: `node tools/check.mjs --quick` (skips phones and mutants).
+While iterating: `node tools/check.mjs --quick` (skips phone layouts).
 
 ## Commands
 
 ```sh
 node tools/check.mjs                                        # the gate
+node tools/harness/explore.mjs <key> --verbose               # walk every state of the core
 node tools/harness/playtest.mjs <key> --games 200           # soak one game
 node tools/harness/playtest.mjs <key> --seed 137 --players 4 --reconnect --verbose   # replay a failure (copy the printed command)
 node tools/harness/phone.mjs <key> --shape se --shots /tmp/shots
-node tools/harness/mutants.mjs <key> --verbose
+node tools/check.mjs --mutants                              # optional: also run mutants for changed games
+node tools/harness/mutants.mjs <key> --verbose              # optional: audit one game's mutants
 node tools/validate.mjs ./mygame                            # or mygame.zip
 ```
 

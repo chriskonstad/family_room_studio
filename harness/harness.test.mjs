@@ -42,14 +42,17 @@ function tempDir(tag) { const d = mkdtempSync(join(tmpdir(), `fr-selftest-${tag}
 /**
  * TAP: every player taps; the host counts to GOAL and ends the game. Small enough to
  * read at a glance, and it passes every playtest mode — so whatever a test changes
- * about it is the only thing that can make a check fail.
+ * about it is the only thing that can make a check fail. Built like every real game:
+ * a pure core on FR.defineGame, mounted with FR.mountGame. The probes below reach past
+ * the core on purpose (they observe the SHELL the runner models), through a thin
+ * wrapper around the Table that mountGame is handed.
  *
  *   goal      taps to finish
- *   tickMs    the host publishes a tick counter this often (FR.timers), 0 for none
+ *   tickMs    the core declares a tick timer this often, 0 for none
  *   buzz      clients buzz (Table.haptic) on every state they are handed
- *   lateSeed  the host throws once Table.seed is above this
- *   noPauseBy the host throws at this game time (ms) if no pause has happened yet
- *   deal      the host deals every other player a private card at the start
+ *   lateSeed  init throws once the seed is above this
+ *   noPauseBy the tick throws at this game time (ms) if no pause has happened yet
+ *   deal      every player but the host is privately sent a card
  *   pausedTaps the host counts taps it handled while the table was paused (state.pt)
  *   endTwice  the host calls endGame twice, the second time naming someone else
  *   probe     clients answer every state with a 'seen'; the host counts any message
@@ -59,15 +62,46 @@ function tempDir(tag) { const d = mkdtempSync(join(tmpdir(), `fr-selftest-${tag}
 function tapGame({ goal = 60, tickMs = 0, buzz = false, lateSeed = 0, noPauseBy = 0, deal = false, pausedTaps = false, endTwice = false, probe = false } = {}) {
   return `
 function createGame(Table, root) {
-  var GOAL = ${goal};
-  var G = null, table = null, sawPause = false, ms = 0, inBroadcast = false;
+  var GOAL = 60;
+  GOAL = ${goal};
+  var sawPause = false, inBroadcast = false, re = 0, sync = 0, mounted = null;
   Table.onPause(function () { sawPause = true; });
+
+  var core = FR.defineGame({
+    init: function (players, seed) {
+      ${lateSeed ? `if (seed > ${lateSeed}) throw new Error('late seed');` : ''}
+      var by = {};
+      players.forEach(function (p) { by[p.id] = 0; });
+      return { phase: 'play', n: 0, ticks: 0, ms: 0, pt: 0, by: by, order: players.map(function (p) { return p.id; }) };
+    },
+    players: function (s) { return s.order; },
+    phase: function (s) { return s.phase; },
+    intents: {
+      tap: { phase: 'play', step: function (ctx) {
+        var s = ctx.state;
+        s.n++; s.by[ctx.from]++; ${pausedTaps ? 'if (Table.isPaused) s.pt++;' : ''}
+        if (s.n >= GOAL) s.phase = 'over';
+      } },
+      seen: { hidden: true, step: function () {} }
+    },
+    timers: function (s) { return ${tickMs ? `s.phase === 'play' ? { tick: { key: s.ticks, delayMs: ${tickMs} } } : {}` : '{}'}; },
+    onTimer: function (ctx) {
+      ctx.state.ticks++; ctx.state.ms += ${tickMs || 0};
+      ${noPauseBy ? `if (ctx.state.ms >= ${noPauseBy} && !sawPause) throw new Error('never paused');` : ''}
+    },
+    publicView: function (s) { return { phase: s.phase, n: s.n, ticks: s.ticks${pausedTaps ? ', pt: s.pt' : ''}${probe ? ', re: re, sync: sync' : ''} }; },
+    privateView: function (s, id) { return ${deal ? "id === s.order[0] ? null : { card: 'secret-' + id }" : 'null'}; },
+    terminal: function (s) { return s.phase === 'over' ? FR.standings.byScore(s.by) : null; }
+  });
+
   function wire() {
     var b = root.querySelector('[data-act="tap"]');
     if (b) b.onclick = function () {
-      var before = G ? G.n : null;
+      var st = mounted && mounted.getState ? mounted.getState() : null;
+      var before = st ? st.n : null;
       Table.send({ t: 'tap' });
-      if (G && G.n !== before) G.sync++;
+      var after = mounted && mounted.getState ? mounted.getState() : null;
+      if (after && after.n !== before) sync++;
     };
   }
   function render(s) {
@@ -76,35 +110,21 @@ function createGame(Table, root) {
       : '<p>Done</p>';
     wire();
   }
-  function publish() { var s = { phase: G.phase, n: G.n, ticks: G.ticks${pausedTaps ? ', pt: G.pt' : ''}${probe ? ', re: G.re, sync: G.sync' : ''} };
-    inBroadcast = true; Table.broadcast({ t: 'state', s: s }); inBroadcast = false; render(s); }
-  if (Table.isHost) {
-    Table.onStart(function (players) {
-      ${lateSeed ? `if (Table.seed > ${lateSeed}) throw new Error('late seed');` : ''}
-      G = { phase: 'play', n: 0, ticks: 0, pt: 0, re: 0, sync: 0, by: {} };
-      players.forEach(function (p) { G.by[p.id] = 0; });
-      table = FR.host({ state: G, players: players.map(function (p) { return p.id; }), hostId: Table.me.id,
-        phase: function () { return G.phase; }, publish: publish,
-        intents: { tap: { phase: 'play', run: function (ctx) {
-          G.n++; G.by[ctx.from]++; if (Table.isPaused) G.pt++;
-          if (G.n >= GOAL) { G.phase = 'over'; table.stop(); Table.endGame(FR.standings.byScore(G.by));
-            ${endTwice ? "Table.endGame({ winnerId: 'p1', standings: [] });" : ''} }
-        } } } });
-      ${deal ? `players.forEach(function (p) { if (p.id !== Table.me.id) Table.sendTo(p.id, { t: 'card', card: 'secret-' + p.id }); });` : ''}
-      ${tickMs ? `table.timers.every('tick', ${tickMs}, function () {
-        G.ticks++; ms += ${tickMs};
-        ${noPauseBy ? `if (ms >= ${noPauseBy} && !sawPause) throw new Error('never paused');` : ''}
-        publish();
-      });` : ''}
-      publish();
-    });
-    Table.onMessage(function (from, msg) { if (inBroadcast) G.re++; if (table && msg.t !== 'seen') table.handle(from, msg); });
-  } else {
-    Table.onStart(function () { render(null); });
-    Table.onMessage(function (from, msg) {
-      if (msg.t === 'state') { ${buzz ? "Table.haptic('light');" : ''} render(msg.s); ${probe ? "Table.send({ t: 'seen' });" : ''} }
-    });
-  }
+
+  // The shell as mountGame sees it — with the probes spliced in.
+  var T = Object.create(Table);
+  T.broadcast = function (m) { inBroadcast = true; Table.broadcast(m); inBroadcast = false; };
+  T.onMessage = function (cb) { Table.onMessage(function (from, msg) { if (inBroadcast) re++; cb(from, msg); }); };
+  T.endGame = function (r) { Table.endGame(r); ${endTwice ? "Table.endGame({ winnerId: 'p1', standings: [] });" : ''} };
+
+  mounted = FR.mountGame(core, T, {
+    onWaiting: function () { render(null); },
+    onState: function (s) {
+      ${buzz ? "if (!Table.isHost) Table.haptic('light');" : ''}
+      render(s);
+      ${probe ? "if (!Table.isHost) Table.send({ t: 'seen' });" : ''}
+    }
+  });
 }`;
 }
 
@@ -163,8 +183,14 @@ await test('--strict errors on a real Date.now() and on connection code, not on 
   assert.match(errs, /game\.js:1 uses Date\.now/);
   assert.match(errs, /game\.js:2 registers Table\.onPlayerLeave/);
   assert.match(errs, /game\.js:3 sends a 'hello'/);
-  const clean = writeBundle(root, 'clean', "// No Table.onPlayerLeave( here, and no Date.now().\nvar tip = 'Date.now() is banned';\n");
+  const clean = writeBundle(root, 'clean', "// No Table.onPlayerLeave( here, and no Date.now().\nvar tip = 'Date.now() is banned';\nFR.mountGame(FR.defineGame({}), Table, {});\n");
   assert.deepEqual(validateBundle(clean, { strict: true }).errors, []);
+});
+
+await test('--strict requires a game built on FR.defineGame + FR.mountGame; a comment naming them does not count', () => {
+  const root = tempDir('validate');
+  const raw = writeBundle(root, 'raw', "// FR.defineGame( FR.mountGame( — just a comment\nTable.onMessage(function () {});\n");
+  assert.match(validateBundle(raw, { strict: true }).errors.join('\n'), /not built on FR\.defineGame \+ FR\.mountGame/);
 });
 
 /* ---------------------------------------------------------------- bumps --- */

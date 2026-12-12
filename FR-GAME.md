@@ -1,393 +1,368 @@
-# `FR` — the game-structure library
+# `FR` — how a Family Room game is written
 
-`FR` is already there. Both harnesses inject `tools/sdk/fr-game.js` before your game runs,
-so you never import or bundle it. It has no dependencies and never touches the DOM.
+`FR` is already there. The shell and both harnesses inject `tools/sdk/fr-game.js` before your
+game runs, so you never import or bundle it. It has no dependencies and never touches the DOM.
 
-It is a **library, not a framework**. Take one piece or all of them. `FR.deck` doesn't know
-`FR.seats` exists.
+A game is **a pure core plus a thin shell**, and there is exactly one way to write it:
 
-> `fr-feel.js` is how a game *feels* — animations, haptics, sound.
-> `fr-game.js` is how a game is *shaped* — decks, turns, elimination, scoring.
+- **`FR.defineGame(spec)`: the rules.** These are plain functions of plain JSON state: `init`, the
+  intents and their guards, the timers that should be running, what everyone sees, what
+  one phone sees, and when it's over. They never touch `Table`, the DOM, the clock or
+  `Math.random`.
+- **`FR.mountGame(core, Table, ui)`: everything impure.** It routes intents, arms the timers the
+  core declares, sends private views before the public one, and ends the game exactly once.
+  Your `ui` only draws.
+
+Because the rules are a function from (state, event) to state, `harness/explore.mjs` can
+walk **every** state a table can reach and check every one. `tla/FRRunner.tla` model-checks
+the shell's half. `validate.mjs --strict` refuses a game built any other way.
+
+> `fr-feel.js` is how a game *feels*: animations, haptics, sound.
+> `fr-game.js` is how a game is *shaped*: rules, turns, decks, scoring.
 
 ---
 
 ## Cheat sheet
 
 ```js
-// Randomness you can replay. Use this INSTEAD OF Math.random(), always.
-var r = FR.rng(seed);        r(); r.int(6); r.range(1,6); r.pick(list); r.shuffle(list)
+// The rules — top level of game.js, outside createGame.
+var CORE = FR.defineGame({
+  init(players, seed, meta) { return { phase: 'play', rng: seed, seats: …, … }; },
+  phase(s), seats(s), frozen(s), players(s),      // what the guards read
+  intents: { name: { turn, host, phase, when(ctx), options(ctx), hidden, step(ctx) } },
+  timers(s) { return { name: ms | { key, delayMs } }; },  onTimer(ctx),
+  publicView(s, meta), privateView(s, playerId, meta),
+  terminal(s, meta) { return null | { winnerId, standings }; },
+  useClock: true, clockStreamMs(s), onScreensChange(s, count, meta)
+});
 
-// A deck that reshuffles its own discards.
-var deck = FR.deck(cards, r);
-deck.draw(); deck.drawMany(3); deck.peek(); deck.discard(card);
-deck.left; deck.discarded; deck.exhausted; deck.drawn
+// The shell — inside createGame.
+FR.mountGame(CORE, Table, { onWaiting(), onState(pub, priv, ctx), onPrivate(priv, ctx), onEnd(result) });
 
-// Turn order, statuses, elimination, and who won.
-var seats = FR.seats(['p0','p1','p2']);
-seats.startRound(rotateDealer); seats.next(); seats.moveTo(id);
-seats.setStatus(id,'busted');   // temporary — cleared next round
-seats.eliminate(id);            // permanent — order becomes the ranking
-seats.current; seats.active; seats.remaining; seats.out; seats.survivor; seats.settled;
-seats.status(id); seats.isActive(id); seats.dealer
-
-// The scoreboard Table.endGame wants.
-FR.standings.byScore({p0:12, p1:30})            // -> {winnerId, standings}
-FR.standings.byElimination(seats)               // last one standing
-                                                // opts: {lowestWins, detail:(id,n)=>string}
-
-// Named timers you can kill all at once.
-var timers = FR.timers();
-timers.after('boom', 3000, fn); timers.every('tick', 1000, fn);
-timers.cancel('boom'); timers.cancelAll(); timers.pending
-
-// One game-time clock every phone counts down from (NOT Date.now()).
-var clock = FR.clock(timers); clock.start();          // host
-clock.now(); clock.deadlineIn(11);                    // put now in state; re-send it
-                                                      // on a timer while a countdown runs
-var phoneClock = FR.clock();                          // phone
-phoneClock.see(state); phoneClock.left(deadline);     // seconds left
-
-// The host-authoritative reducer.
-var table = FR.host({ state, seats, publish, phase, timers, intents });
-table.handle(from, msg); table.hold(ms, fn); table.sequence(ms, steps, done);
-table.busy; table.rejected; table.stop()
+// Building blocks a core uses (every call returns a NEW value):
+var r = FR.rng(s.rng); r(); r.int(6); r.range(1,6); r.pick(list); r.shuffle(list); s.rng = r.state();
+FR.pure.deck.init(cards, r)  .draw(d, r) → {card, deck}  .drawMany(d, n, r) → {cards, deck}
+             .peek(d, r)  .discard(d, card)  .reshuffle(d, r)  .add(d, more, r)
+             .left(d)  .discarded(d)  .exhausted(d)  .drawn(d)
+FR.pure.seats.init(ids)  .startRound(st, rotateDealer)  .next(st)  .moveTo(st, id)
+             .setStatus(st, id, 'busted')  .eliminate(st, id)
+             .current(st)  .active(st)  .remaining(st)  .out(st)  .dealer(st)
+             .survivor(st)  .settled(st)  .status(st, id)  .isActive(st, id)
+FR.standings.byScore({p0:12, p1:30}, {lowestWins, detail})   // → {winnerId, standings}
+FR.standings.byElimination(seatsState)                       // survivor first, then last out
+FR.pure.clone(v)  FR.pure.equal(a, b)
 ```
 
 ---
 
-## `FR.rng` — use it instead of `Math.random()`
-
-This is the rule that matters most, and the one every existing game broke.
-
-A game on `Math.random()` cannot be replayed. A bug someone hits in a playtest can never be
-shown again, and fuzzing it is pointless because a failure can't be reproduced. Seed once,
-store the seed in state, and the entire game becomes a function of `(seed, intents)`.
+## The core
 
 ```js
-var r = FR.rng(Table.seed);             // everything random comes from here
+var CORE = FR.defineGame({
+  init: function (players, seed, meta) {
+    var ids = players.map(function (p) { return p.id; });
+    return { phase: 'play', rng: seed >>> 0, seats: FR.pure.seats.startRound(FR.pure.seats.init(ids)), … };
+  },
+  phase:  function (s) { return s.phase; },
+  seats:  function (s) { return s.seats; },          // turn: true and the seated check read these
+  frozen: function (s) { return s.phase === 'reveal'; },
+  intents: {
+    flip: { turn: true, phase: 'play', step: function (ctx) { … } },
+    next: { host: true, phase: 'roundEnd', step: function (ctx) { … } }
+  },
+  timers:  function (s) { return s.phase === 'reveal' ? { next: 1700 } : {}; },
+  onTimer: function (ctx) { /* ctx.state, ctx.name, ctx.now */ },
+  publicView:  function (s, meta) { return { … }; },             // broadcast to everyone
+  privateView: function (s, playerId, meta) { return null; },    // that phone only
+  terminal: function (s) { return s.phase === 'over' ? FR.standings.byScore(s.score) : null; }
+});
 ```
 
-The seed comes from the table, never from the wall clock: a game that seeds
-itself with `Date.now()` is reproducible in principle and never in practice.
+Define the core at the **top level of game.js**, outside `createGame`. That is how
+`explore.mjs` and your own `*.test.mjs` load it without a phone. The core may call `FR`
+(it is pure) but never `Table`, `document`, `Date.now()` or `Math.random()`.
 
-`r.shuffle()` returns a **new** array — shuffling a caller's deck in place is how you
-accidentally shuffle the discard pile too.
+`meta` is `{ hostId, teams, screens, now }`. `seats(s)` (or, for a game with no turn
+order, `players(s)`) names who is seated. **Declare one**: with neither, the seated check
+has nothing to check and any id can send intents.
 
-## `FR.deck` — the pile that refills itself
+### Intents: the guards
 
-```js
-var cards = [];
-for (var n = 1; n <= 12; n++) for (var i = 0; i < n; i++) cards.push(n);
-var deck = FR.deck(cards, r);
+An intent is refused unless it passes every check, **in this order**:
 
-var card = deck.draw();          // reshuffles discards automatically when empty
-deck.discard(card);
-publish({ deckLeft: deck.left }); // players want to see this
-```
+1. **known**: declared in `intents`
+2. **not frozen**: `frozen(s)` is false
+3. **seated**: `from` is at this table
+4. **host**: if `host: true`, only the host
+5. **phase**: if `phase` is set (a string or a list)
+6. **turn**: if `turn: true`, it is `from`'s turn in `seats(s)`
+7. **when**: your own guard, `when(ctx)`
 
-`draw()` returns `undefined` only when the draw pile *and* the discards are empty. Handle
-it — that's the end of the deck, and it's a legitimate way to end a round.
+`ctx` is `{ state, from, msg, hostId, teams, screens, now }`. A refused intent returns the very same state,
+and `mountGame` counts it (the playtest's `--hostile` mode relies on that).
 
-## `FR.seats` — turns, statuses, elimination
+| Field | Use it for |
+|---|---|
+| `options(ctx)` | the argument sets this intent accepts right now: `[{ card: 7 }, { card: 9 }]`. **Declare it for every intent that carries arguments.** `legalMoves` is built from it, and that is how the harness plays and explores the game with no screen. |
+| `when(ctx)` | any guard the fields above can't express. It is checked against each concrete option, so `ctx.msg` is always there. **Validate argument values here, not in `step`**: a `step` that silently ignores a bad value is an accepted intent that does nothing, and that's a dead button no check can see. |
+| `hidden: true` | free text nothing can enumerate. Pair it with a `bot.mjs` for the playtest and `hiddenMoves` in `explore.mjs`. FISHBOWL's phrases work this way. |
+| `step(ctx)` | the change. Mutate `ctx.state` (a private copy), or return a new state, or return `{ state, effects }`. |
 
-Two kinds of not-playing, and confusing them is a real bug:
+Because `legalMoves` and `stepIntent` run the very same guards, the phone can never be
+offered a move the host then refuses. The explorer checks that in every state.
+
+### Timers are declared, not scheduled
+
+`timers(s)` returns what *should* be running in state `s`: `{ name: ms }` or
+`{ name: { key, delayMs } }`. The shell arms what's new and cancels what's gone. It
+**re-arms only when the key changes**: a fuse keyed on the bomb survives every pass, and a
+tick keyed on the elapsed count re-arms each tick. When one fires, `onTimer(ctx)` runs with
+`ctx.name`. Nothing can be left armed after the end, because the shell cancels everything
+once `terminal` returns a result.
+
+**A hold is `frozen(s)` plus a timer.** Enter a `reveal` phase, declare `{ next: 1700 }`,
+and move on in `onTimer`. No tap lands during the pause. This is the guarantee that makes
+STREAK's Flip 3 bug (a stray tap between forced flips dealt 2 cards or 4, never 3)
+unwritable.
+
+### What makes a core walkable
+
+| Rule | Why |
+|---|---|
+| **Randomness lives in the state.** `var r = FR.rng(s.rng); …; s.rng = r.state();` | A state must be *everything*. An rng outside it makes the same state behave two ways. Forgetting to store `s.rng` back replays the same draw forever (a mutant in almost every game). |
+| **Decks and seats are `FR.pure.deck` / `FR.pure.seats`.** Each call returns a new value. | Mutable helpers hide state outside the plain data. |
+| **Keep the state small and finite.** Derive what you can in `publicView` (Pass the Bomb stores `elapsed`, not a growing log; STREAK keeps card codes, not card objects). | Every distinct state is one the explorer visits. An ever-growing history makes every state distinct, and the walk never completes. |
+| **Private things go in `privateView`.** Echo a player's own taps there (CAPTAIN's locked colour) so a rebuilt phone shows them. | The shell sends privates before the public state, only to that phone (proved in `tla/FRRunner.tla`). |
+| **Seat order, not arrival order.** Where simultaneous inputs are stored, store them in seat order (CAPTAIN's taps). | The same taps should make the same state however they arrived. |
+
+### Two kinds of not-playing
 
 | | Call | Cleared by | Use for |
 |---|---|---|---|
-| **Temporary** | `setStatus(id, 'busted')` | `startRound()` | busted, frozen, banked, ready |
-| **Permanent** | `eliminate(id)` | never | knocked out of the game |
+| **Temporary** | `FR.pure.seats.setStatus(st, id, 'busted')` | `startRound` | busted, frozen, banked, ready |
+| **Permanent** | `FR.pure.seats.eliminate(st, id)` | never | knocked out of the game |
+
+`current(st)` is `null` when nobody is active, and that's how a round ends. `eliminate`
+is for your game's own rules and never for connections. A phone that drops pauses the table
+and is caught up when it returns, so no player ever vanishes from a game.
+
+### Decks
+
+`FR.pure.deck.draw(d, r)` reshuffles the discards in when the draw pile runs out. It
+returns `card: undefined` only when both are empty. That's the end of the deck, and a
+legitimate way to end a round. Put `left(d)` in the public view, because players want it.
+
+### Countdowns: game time, anchored to the host
+
+Anything a player counts down (an order expiring, a pick window, a turn timer) must be
+measured against the HOST's clock, never against when a message arrived. The
+arrival-anchored version (`deadline = Date.now() + limit`) restarts at the full limit on
+a phone rebuilt from history. MELTDOWN shipped that bug, and LOOKAWAY and FISHBOWL had
+their own versions.
+
+Set `useClock: true` and put `now: meta.now` in `publicView`. Store deadlines as
+`meta.now + ms`. While a countdown runs, return a re-broadcast interval from
+`clockStreamMs(s)` (CAPTAIN and LOOKAWAY use 250, MELTDOWN 500). A rebuilt phone counts on
+from the last `now` in its history, which can be seconds old, and the stream bounds that.
+On the phone, `ctx.clock.left(deadline)` gives the seconds left, the same on every phone,
+and it holds still through a pause. `ctx.isTickOnly` is true when only `now` changed: skip
+the redraw, so the buttons don't swap out from under a thumb.
+
+Name clock fields `now`, `deadline` or `*Ends`. The harness's pause and reconnect
+comparisons treat those as clock readings.
+
+### Effects: what a step wants felt
+
+A step (or `onTimer`) returns effects alongside its state:
 
 ```js
-var seats = FR.seats(Table.players.map(function (p) { return p.id; }));
-seats.startRound();               // first round — don't rotate the dealer yet
-
-// ...someone busts this round but is back next round:
-seats.setStatus(seats.current, 'busted');
-
-// ...someone is out of the game entirely:
-seats.eliminate(victim);
-if (seats.settled) finish();      // exactly one player left
-
-// Passing play. next() returns null when NOBODY is active — that's the round ending.
-if (!seats.next()) endRound();
-```
-
-`eliminate()` is idempotent. It is for your game's own rules — a player busting
-out — and never for connections: a phone that drops pauses the table and is caught
-up when it returns, so no player ever vanishes from a game (no `onPlayerLeave`).
-
-## `FR.standings` — one scoreboard, sorted one way
-
-```js
-// Points game:
-var result = FR.standings.byScore(G.totals, { detail: function (id, n) { return n + ' pts'; } });
-Table.endGame({ title: G.names[result.winnerId] + ' wins!', winnerId: result.winnerId,
-                standings: result.standings });
-
-// Last-one-standing game — survivor first, then whoever lasted longest:
-var result = FR.standings.byElimination(seats);
-```
-
-Ties break stably (by id), so two players on the same score always rank in the same order
-rather than flipping between renders.
-
-## `FR.timers` — name them, then you can kill them
-
-```js
-var timers = FR.timers();
-timers.every('heat', 250, tickHeat);
-timers.after('boom', r.range(8000, 20000), explode);
-// ...later, wherever the round ends — one call, nothing leaks:
-timers.cancelAll();
-```
-
-Reusing a name replaces the old timer rather than running both. When a game ends, call
-`cancelAll()` (or `table.stop()`) — a finished game that keeps ticking under the results
-screen is a bug that has shipped here before.
-
-## `FR.clock` — countdowns that survive a rebuild
-
-Anything a player counts down — an order expiring, a pick window, a turn timer — must
-be measured against the HOST's clock, never against when a message happened to arrive
-on one phone. The arrival-anchored version (`deadline = Date.now() + limit`) is wrong
-in exactly the situation the shell creates on purpose: a rebuilt phone receives the
-order late and restarts it at the full limit while the table is seconds from expiry.
-MELTDOWN shipped that; LOOKAWAY and FISHBOWL had their own versions.
-
-```js
-// host
-var clock = FR.clock(timers); clock.start();
-state = { ..., now: clock.now() };
-var due = clock.deadlineIn(11);              // send `due` with the order
-// phone
-var clock = FR.clock();
-onState: clock.see(state);
-clock.left(due);                             // seconds left — same on every phone
-```
-
-A phone counts on between states on GAME time — the shell's timer shim keeps it, and
-it stops while the table is paused — so a countdown holds still through a pause, as
-the host's does, instead of reading 0 the moment play resumes.
-
-**While a countdown runs, the host re-sends its state on a timer.** `see(state)`
-takes the state's `now` as the host's time *at the moment the phone sees it*, and the
-phone counts on from there. A phone rebuilt from the history replays every old state
-in one burst, so the reading it keeps is the last one in its history — sent whenever
-the host last had something to say, which can be seconds before the drop. Counting on
-from that, it shows seconds the table no longer has. Republishing on a timer bounds
-how old that last reading can be, and the next tick corrects it:
-
-```js
-// host: when the countdown starts — cancel it when the countdown ends
-timers.every('clock', 250, publish);
-// phone: a tick moves nothing but `now`, so don't redraw for one
-function sameButNow(a, b) {
-  return JSON.stringify(Object.assign({}, a, { now: 0 })) ===
-         JSON.stringify(Object.assign({}, b, { now: 0 }));
-}
-onState: var tick = view && sameButNow(view, state);
-         view = state; clock.see(state); if (!tick) render();
-```
-
-CAPTAIN and LOOKAWAY re-send every 250ms while an order or pick window is open,
-MELTDOWN every 500ms while the reactor runs. Their phones skip the redraw when only
-`now` changed: the bar reads the clock by itself, and a redraw would swap the buttons
-out from under a thumb.
-
-Name clock fields `now`, `deadline` or `*Ends`: the harness's pause/reconnect
-comparisons treat those as clock readings (they may differ by a tick across a pause)
-and require everything else in the state to match exactly. CAPTAIN, LOOKAWAY,
-MELTDOWN and FISHBOWL run on this; TEMPO and PASSBOMB stream the same idea by hand.
-
-## `FR.host` — the four checks games kept forgetting
-
-```js
-var table = FR.host({
-  state:   G,
-  seats:   seats,
-  timers:  timers,
-  phase:   function () { return G.phase; },
-  publish: publish,                       // called after every accepted intent
-  intents: {
-    flip: { turn: true, phase: 'playing', run: function (ctx) { drawFor(ctx.from); } },
-    bank: { turn: true, phase: 'playing', run: function (ctx) { bank(ctx.from); } },
-    next: { phase: 'roundEnd',            run: function ()    { startRound(); } },
-    vote: function (ctx) { G.votes[ctx.from] = ctx.msg.choice; }   // open to anyone
-  }
-});
-
-Table.onMessage(function (from, msg) { table.handle(from, msg); });
-```
-
-Every intent is refused unless it passes all of:
-
-1. **known** — declared in `intents`
-2. **not frozen** — no `hold()`/`sequence()` in flight
-3. **seated** — `from` is a real player at this table
-4. **right phase** — if you declared one
-5. **their turn** — if you set `turn: true`
-
-`ctx` is `{ from, msg, state, table }`. `table.rejected` lists recent refusals with a reason,
-which is what you read when an intent mysteriously does nothing.
-
-### `options` — declare the move space, get fuzzing for free
-
-This is the single highest-value thing you can add to a game.
-
-A bot driving through the DOM has to reverse-engineer what's playable from rendered HTML.
-That works until a move is two taps ("pick a card", then "Climb") or typed text — and then
-the bot stalls and your game looks broken when it isn't. SUMMIT, TAPAS and FISHBOWL were all
-untestable headlessly for exactly this reason.
-
-Declare what an intent would accept, and the harness can play the game with **no screen at
-all**:
-
-```js
-play: {
-  phase: 'playing:play',
-  when:    (ctx) => ctx.from === G.turn,
-  options: (ctx) => G.hands[ctx.from].filter(c => canPlay(ctx.from, c))
-                                     .map(c => ({ card: { c: c.c, v: c.v } })),
-  run:     (ctx) => { … }
+step: function (ctx) {
+  …
+  return { state: ctx.state, effects: [
+    { to: 'all', feel: 'pass' },                 // every phone
+    { to: holder, feel: 'arrive' },              // just the new holder
+    { to: [a, b], sound: 'ding' },               // some players
+    { to: 'screen', boom: true }                 // the TV's screen.js reads msg.fx
+  ] };
 }
 ```
 
-`table.legalMoves(playerId)` now returns concrete messages — `{t:'play', card:{c:'jungle',v:7}}`
-— filtered by the same turn / host / phase / busy checks `handle()` applies.
+`to` is required. `mountGame` sends each effect with the message that step already
+produces: effects for everyone ride the public broadcast, and an effect for one player
+rides that player's private message. So an effect arrives with the state it belongs to,
+once. A phone rebuilt from the history replays it muted, so nothing rings twice. Each
+phone plays `feel`, `sound` and `haptic` itself, with `mine: true` when the effect was
+addressed to that phone. Give the `ui` an `onEffect(effect, ctx)` to decide yourself
+(animate a particular element, say). `{ saveState: … }` stays on the host. The explorer
+checks every effect is plain data addressed to someone at the table, and
+`tla/FRRunner.tla` with the real code's traces checks delivery and replay muting.
 
-| Option | Use it for |
-|---|---|
-| `options(ctx)` | the argument sets this intent accepts right now |
-| `when(ctx)` | any guard `turn`/`host`/`phase` can't express — checked by `handle` **and** `legalMoves` (against each concrete option, so `ctx.msg` is always the message), so they can never disagree. Validate argument values HERE, not inside `run`: a `run` that silently ignores a bad value is an accepted intent that does nothing |
-| `hidden: true` | keep it out of the move space (free text nothing can enumerate — pair it with a `bot.mjs`) |
+---
 
-The UI becomes one view of this list rather than the only place it exists. You don't have to
-restructure your game to get it: SUMMIT kept its own deck and scoring and only moved its
-intent handling across.
-
-*Free text* (a typed phrase, a drawn gesture) genuinely can't be enumerated — mark it
-`hidden` and let the bundle's `bot.mjs` supply it. FISHBOWL does exactly that.
-
-### `hold` and `sequence` — the Flip 3 bug, made unwritable
-
-STREAK's "Flip 3" dealt 2 cards or 4, never 3. The forced flips were 800ms apart, Flip and
-Bank stayed live in the gaps, and a stray tap re-entered the sequence.
+## The shell
 
 ```js
-// A dramatic pause with the table frozen. Players get to SEE what just happened
-// before the modal covers it, and no tap during the pause can land.
-table.hold(1700, function () { G.phase = 'roundEnd'; });
-
-// A scripted multi-step sequence — forced flips, a cascade, a countdown.
-table.sequence(800, [
-  function () { dealOne(); },
-  function () { dealOne(); },
-  function () { dealOne(); }
-], function () { if (!seats.next()) endRound(); });
+function createGame(Table, root) {
+  FR.mountGame(CORE, Table, {
+    onWaiting: function () { render(null); },              // a phone before any state
+    onState:   function (pub, priv, ctx) { if (!ctx.isTickOnly) render(pub, priv, ctx.clock); },
+    onPrivate: function (priv, ctx) { mine = priv; }       // optional: else onState redraws
+  });
+}
 ```
 
-Both publish each frame as they go, so the animation is visible, and both refuse all input
-until they finish. `table.busy` is true throughout.
+Controls send intents with `Table.send({ t: 'flip' })`, nothing else. The host's own phone
+runs the same `ui`, and its private view never crosses the wire.
+
+---
+
+## `explore.mjs`: what every reachable state must satisfy
+
+```js
+// playtest/samples/<key>/explore.mjs (all optional except as noted)
+export default {
+  players: [2, 3, 4], seeds: 3, maxStates: 40000,   // the exhaustive walk's bound per table
+  walks: 20, walkSteps: 5000,                        // random whole games per table, step cap
+  invariant(s, { core, players, meta }) { return null; /* or 'what went wrong' */ },
+  hiddenMoves(s, playerId) { return []; }            // REQUIRED if any intent is hidden
+};
+```
+
+`node harness/explore.mjs <key>` (part of `node check.mjs`) does two things per table:
+
+1. **An exhaustive walk.** It takes every move of every player and every timer, breadth
+   first, up to `maxStates` states.
+2. **Random whole games.** It plays `walks` seeded random games all the way to an ending,
+   because a bounded walk never sees the last round, the deck running dry, or the
+   standings. A random game that runs `walkSteps` steps without ending fails.
+
+Both go through the same checks, at every state:
+
+- nothing throws
+- no step mutates its input
+- the same step twice gives the same result
+- state, views and effects survive a JSON round trip
+- every move `legalMoves` offers is accepted
+- the core declares a roster, and nobody outside it can move anything (bare intents, or real moves with arguments)
+- a game that isn't over always has a move or an armed timer
+- the final standings rank every seat exactly once (a `{ teamId }` row ranks that team's members)
+- an ended game offers no moves
+- your `invariant` holds
+- every effect is plain data addressed to someone at the table (`to`)
+- **clock-blind** (`useClock` cores only): nothing changes when every clock reading moves
+  later. Keep absolute times only in fields named `now`, `deadline` or `*Ends`. That is
+  also what lets a timed game's walk finish instead of every tick being a new state.
+- **TV** (cores with `onScreensChange`): a TV coming and going is explored like a move.
+
+Time is exactly what `mountGame` gives the core. A core without `useClock` never sees the
+clock move (`meta.now` is 0). A clock core sees game time in 250ms ticks.
+
+When a table's walk is **complete**, it also proves that the game **can always finish**:
+from every reachable state, *some* sequence of moves and timers ends it, for the deals
+(seeds) walked. That isn't "every run ends", because players who pass a bomb back and
+forth forever are allowed to. The ✓ line says which tables and deals that covers, how many
+endings were seen, and how many random games ended. A violation prints the exact events
+from the start.
+
+Put conservation laws, bounds and cross-field consistency in `invariant`. Put properties of
+a *whole game* (every round is a fresh shuffle, totals add up across rounds) in a
+`*.test.mjs` that drives the core directly: `loadCore` from `harness/explore.mjs` (see
+`passbomb/fuse.test.mjs`, `holdem/tournament.test.mjs`). "No dead buttons" here can only
+catch a step that throws, because `legalMoves` uses the very guards `stepIntent` does. The
+real dead-button check is the playtest's `--ui` mode, which presses the phone's actual
+controls.
 
 ---
 
 ## A complete game
 
-A working press-your-luck host in ~40 lines, using nothing but the library. This is the
-shape to copy.
+Press your luck: flip cards into your line; a duplicate busts you for the round; bank to
+keep your line's total; first to 200 wins.
 
 ```js
-var r     = FR.rng(G.seed);
-var seats = FR.seats(Table.players.map(function (p) { return p.id; }));
-var deck  = FR.deck(buildCards(), r);
-var timers = FR.timers();
-var G = { phase: 'playing', round: 1, score: {}, hand: {} };
-
-seats.startRound();
-
-var table = FR.host({
-  state: G, seats: seats, timers: timers,
-  phase: function () { return G.phase; },
-  publish: publish,
+var LUCK = FR.defineGame({
+  init: function (players, seed) {
+    var r = FR.rng(seed), cards = [];
+    for (var n = 1; n <= 12; n++) for (var i = 0; i < n; i++) cards.push(n);
+    var ids = players.map(function (p) { return p.id; });
+    var score = {}; ids.forEach(function (id) { score[id] = 0; });
+    return { phase: 'play', deck: FR.pure.deck.init(cards, r), rng: r.state(),
+             seats: FR.pure.seats.startRound(FR.pure.seats.init(ids)), line: {}, score: score };
+  },
+  phase: function (s) { return s.phase; },
+  seats: function (s) { return s.seats; },
+  frozen: function (s) { return s.phase === 'roundEnd'; },
   intents: {
-    flip: { turn: true, phase: 'playing', run: function () {
-      var card = deck.draw();
-      if (card === undefined) return endRound();
-      var hand = G.hand[seats.current] || (G.hand[seats.current] = []);
-      if (hand.indexOf(card) !== -1) {
-        Table.feel('bust', { mine: seats.current === Table.me.id });
-        seats.setStatus(seats.current, 'busted');
-        G.hand[seats.current] = [];
-      } else {
-        hand.push(card);
-        Table.feel('gain', { mine: seats.current === Table.me.id });
-      }
-      if (!seats.next()) endRound();
+    flip: { turn: true, phase: 'play', step: function (ctx) {
+      var s = ctx.state, r = FR.rng(s.rng), id = FR.pure.seats.current(s.seats);
+      var d = FR.pure.deck.draw(s.deck, r); s.deck = d.deck; s.rng = r.state();
+      var line = s.line[id] || (s.line[id] = []);
+      line.push(d.card);
+      if (line.indexOf(d.card) !== line.length - 1) { clearLine(s, id); s.seats = FR.pure.seats.setStatus(s.seats, id, 'busted'); }
+      passTurn(s);
     } },
-    bank: { turn: true, phase: 'playing', run: function () {
-      var id = seats.current;
-      G.score[id] = (G.score[id] || 0) + sum(G.hand[id]);
-      G.hand[id] = [];
-      seats.setStatus(id, 'stayed');
-      if (!seats.next()) endRound();
-    } },
-    next: { phase: 'roundEnd', run: function () {
-      G.round++; G.phase = 'playing'; seats.startRound(true); 
+    bank: { turn: true, phase: 'play', step: function (ctx) {
+      var s = ctx.state, id = FR.pure.seats.current(s.seats);
+      s.score[id] += (s.line[id] || []).reduce(function (a, b) { return a + b; }, 0);
+      clearLine(s, id); s.seats = FR.pure.seats.setStatus(s.seats, id, 'stayed');
+      passTurn(s);
     } }
-  }
+  },
+  timers: function (s) { return s.phase === 'roundEnd' ? { next: 1700 } : {}; },  // let them see it
+  onTimer: function (ctx) {
+    var s = ctx.state;
+    s.phase = Object.keys(s.score).some(function (id) { return s.score[id] >= 200; }) ? 'over' : 'play';
+    if (s.phase === 'play') {
+      Object.keys(s.line).forEach(function (id) { clearLine(s, id); });
+      s.seats = FR.pure.seats.startRound(s.seats, true);
+    }
+  },
+  publicView: function (s) {
+    return { phase: s.phase, line: s.line, score: s.score, deckLeft: FR.pure.deck.left(s.deck),
+             turn: FR.pure.seats.current(s.seats) };
+  },
+  terminal: function (s) { return s.phase === 'over' ? FR.standings.byScore(s.score) : null; }
 });
 
-function endRound() {
-  G.phase = 'roundEnd';
-  table.hold(1700, function () {          // let players see what ended it
-    var top = FR.standings.byScore(G.score);
-    if (G.score[top.winnerId] >= 200) {
-      G.phase = 'gameOver';
-      timers.cancelAll();
-      Table.endGame({ title: 'Winner!', winnerId: top.winnerId, standings: top.standings });
-    }
-  });
+// Played cards go back on the discard pile, which the deck reshuffles in when it runs
+// dry. Forget this and the deck runs out a few rounds in and `draw` hands back
+// `undefined` — the exact bug a 300-game random run of this example caught.
+function clearLine(s, id) {
+  (s.line[id] || []).forEach(function (c) { s.deck = FR.pure.deck.discard(s.deck, c); });
+  s.line[id] = [];
 }
 
-function publish() { Table.broadcast({ view: G, deckLeft: deck.left, turn: seats.current }); }
-Table.onMessage(function (from, msg) { table.handle(from, msg); });
+function passTurn(s) {
+  s.seats = FR.pure.seats.next(s.seats);
+  if (!FR.pure.seats.current(s.seats)) s.phase = 'roundEnd';     // nobody left active
+}
+
+function createGame(Table, root) {
+  FR.mountGame(LUCK, Table, { onWaiting: function () { draw(root, null); },
+                              onState: function (v) { draw(root, v); } });
+}
 ```
 
 ---
 
 ## Testing your game
 
-The gate is one command — run it before every commit, and CI runs exactly it:
+The gate is one command. Run it before every commit; CI runs exactly it:
 
 ```sh
-node check.mjs            # everything: conformance, validation, playtests,
-                          # screens, phone layouts, bundle tests, mutants
-node check.mjs --quick    # while iterating: skips phone layouts and mutants
+node check.mjs            # everything: conformance, TLA+, validation, exploration,
+                          # playtests, screens, phone layouts, bundle tests
+node check.mjs --quick    # while iterating: skips phone layouts
 ```
 
 Setup once: `npm ci && npx playwright-core install webkit`.
 
-`FR` has no DOM and no `Table` dependency, so host logic built on it runs under plain node:
+What each layer is for:
 
-```sh
-node sdk/fr-game.test.mjs      # the library's own suite, incl. a fuzz soak
-```
-
-The suite's `fakeClock` is worth copying: it makes a 60-second game run in a millisecond, so
-you can fuzz thousands of games in seconds. Pair it with `FR.rng(seed)` and any failure comes
-with a seed that reproduces it exactly.
-
-The invariants worth asserting for any game — the headless playtest
-(`node harness/playtest.mjs <game>`) now checks every one of these automatically,
-across table sizes, hostile input, mid-game disconnects and mid-game pauses:
-
-- it never throws, whatever arrives
-- it always terminates
-- a rejected intent changes nothing
-- `endGame` fires exactly once
-- a finished game leaves no timers armed
-- the same seed replays the same game, move for move
-- nothing moves while the table is paused
-
-That last set found a real hole on its first run: `FR.host` used to accept intents from an id
-that wasn't seated at all.
+| Check | Catches |
+|---|---|
+| `harness/explore.mjs` | rules bugs in *any* reachable state, including ones no bot ever plays into (a sailor who never taps, a 9–0 runaway); random whole games to the end |
+| `*.test.mjs` on the core | whole-game properties: shuffles carried, totals summed, rounds rotate |
+| `harness/playtest.mjs` | the phone and shell together: dead buttons, reconnects, pauses, hostile input, leaks |
+| `harness/phone.mjs` / `screen.mjs` | layout: nothing scrolls, clips or overlaps; the TV never draws anything private |
+| `harness/mutants.mjs` (opt-in) | that all of the above still catches the bugs it claims to |

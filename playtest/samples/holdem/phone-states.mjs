@@ -9,7 +9,7 @@
  */
 import TV from './screen-states.mjs';
 
-const HOLE = { t: 'hole', cards: [{ r: 13, s: 0 }, { r: 13, s: 1 }] };
+const HOLE = [{ r: 13, s: 0 }, { r: 13, s: 1 }];
 
 export default TV
   .filter(entry => entry.payload && entry.payload.s && entry.payload.s.order.includes('p1'))
@@ -19,6 +19,6 @@ export default TV
       name: entry.name + ', no TV',
       as: 'p1',
       players: s.order.length,
-      messages: [{ t: 'state', s }, Object.assign({ hand: s.hand }, HOLE)]
+      messages: [{ t: 'state', s }, { t: 'private', p: { hand: s.hand, cards: HOLE } }]
     };
   });

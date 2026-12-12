@@ -1,17 +1,11 @@
 /* SUMMIT — a two-player expedition card game (Lost Cities mechanics; original
    name/theme/art). Same bundle on both devices; host authoritative. Hands are
-   PRIVATE: the host deals them via Table.sendTo, so opponents never see them. */
+   PRIVATE: each is the core's privateView, which FR.mountGame sends only to its
+   owner (Table.sendTo), so opponents and the TV never see them. */
 
 function createGame(Table, root) {
   const MY = Table.me.id;
-  const ROUTES = [
-    { k:'glacier', icon:'❄️', color:'#5aa0e0' },
-    { k:'volcano', icon:'🌋', color:'#e0564b' },
-    { k:'jungle',  icon:'🦜', color:'#43b06b' },
-    { k:'desert',  icon:'🏜️', color:'#d99a2e' },
-    { k:'reef',    icon:'🐠', color:'#9b6ee0' },
-  ];
-  const ROUNDS = 3;
+  const ROUTES = SUMMIT_ROUTES;
   let view = null;     // public state (both devices render this)
   let myHand = [];     // private hand (sent by host via sendTo)
   let sel = null;      // selected hand index
@@ -19,208 +13,32 @@ function createGame(Table, root) {
   let seenPlay = '';   // route-glow animation: only on a fresh play
   let seenDeal = null; // round whose hand we've already staggered in
   let seenTurn = '';   // "it's your move" nudge: once per turn, not per render
-  let G = null;        // authoritative (host only)
 
   /// Game-feel shim. Everything below funnels through here so a bundle still
   /// runs on a harness that predates Table.feel (and in a plain browser).
   const feel = (ev, o) => { if (Table.feel) Table.feel(ev, o); };
   const dealIn = (nodes, step) => { if (Table.feel && Table.feel.deal) Table.feel.deal(nodes, step); };
 
-  // ---------- host: rules ----------
-  // Seeded from the table: the deal replays exactly under `--seed`, which is what makes
-  // a fuzz failure something you can look at rather than a rumour.
-  const rng = FR.rng(Table.seed);
-  const shuffle = a => rng.shuffle(a);
-  function buildDeck() {
-    const d = [];
-    ROUTES.forEach(r => {
-      for (let i=0;i<3;i++) d.push({ c:r.k, v:0 });          // ⭐ wagers
-      for (let v=2;v<=10;v++) d.push({ c:r.k, v });
-    });
-    return d;  // 60 cards
-  }
-
-  function initGame(players) {
-    G = { order:players.map(p=>p.id), names:{}, emojis:{}, totals:{},
-          round:1, phase:'playing' };
-    players.forEach(p => { G.names[p.id]=p.name; G.emojis[p.id]=p.emoji; G.totals[p.id]=0; });
-    startRound(0);
-  }
-  function startRound(startIdx) {
-    G.deck = shuffle(buildDeck());
-    G.hands = {}; G.routes = {}; G.discards = {};
-    ROUTES.forEach(r => G.discards[r.k] = []);
-    G.order.forEach(id => {
-      G.hands[id] = G.deck.splice(0,8);
-      G.routes[id] = {}; ROUTES.forEach(r => G.routes[id][r.k] = []);
-    });
-    G.turn = G.order[startIdx % 2];
-    G.sub = 'play';                       // play|discard first, then draw
-    G.lastDiscard = null;                 // {pid, color} — can't re-draw same turn
-    G.phase = 'playing';
-    G.banner = 'Round '+G.round+' — '+G.names[G.turn]+' starts';
-  }
-
-  function canPlay(pid, card) {
-    // A malformed card — an unknown colour, a missing value — must be refused, not
-    // dereferenced. The host trusts nothing from the wire: a stale or buggy client used
-    // to take the whole table down here, and the headless fuzzer found it on its second
-    // hostile seed.
-    if (!card || typeof card.v !== 'number' || !G.routes[pid] || !G.routes[pid][card.c]) return false;
-    const pile = G.routes[pid][card.c];
-    if (card.v === 0) return pile.every(x => x.v === 0);            // wagers only before numbers
-    const maxNum = Math.max(0, ...pile.map(x => x.v));
-    return card.v > maxNum;
-  }
-  function removeFromHand(pid, card) {
-    if (!card || !G.hands[pid]) return false;
-    const i = G.hands[pid].findIndex(x => x.c===card.c && x.v===card.v);
-    if (i < 0) return false;
-    G.hands[pid].splice(i,1);
-    return true;
-  }
-  function routeScore(pile) {
-    if (!pile.length) return 0;
-    const wagers = pile.filter(x=>x.v===0).length;
-    const sum = pile.reduce((a,x)=>a+x.v,0);
-    let s = (sum - 20) * (1 + wagers);
-    if (pile.length >= 8) s += 20;
-    return s;
-  }
-  function roundScore(pid) {
-    return ROUTES.reduce((a,r)=>a+routeScore(G.routes[pid][r.k]), 0);
-  }
-
-  // The move space, declared rather than implied.
-  //
-  // SUMMIT's turn is two steps — play or discard a card, THEN draw one — and that shape
-  // is exactly what a DOM-driven bot could not follow: it saw a "Climb" button and no way
-  // to know which card it meant. Declaring `options` makes the whole move set explicit, so
-  // the headless harness can play (and fuzz) this game with no screen at all.
-  //
-  // Sub-phases ride in the phase string so FR can gate on them directly.
-  const phaseNow = () => G.phase === 'playing' ? ('playing:' + G.sub) : G.phase;
-  const myTurn = (ctx) => ctx.from === G.turn;
-  const drawableColors = () => ROUTES.map(r => r.k).filter(c =>
-    G.discards[c].length && !(G.lastDiscard && G.lastDiscard.pid === G.turn && G.lastDiscard.color === c));
-
-  let table = null;
-  function buildTable() {
-    return FR.host({
-      state: G, timers: FR.timers(), hostId: MY,
-      players: G.order,   // so a stale or unseated id can't send anything
-      phase: phaseNow,
-      publish: syncAll,
-      intents: {
-        next:  { host: true, phase: 'roundEnd',
-                 run: () => { G.round++; startRound(G.round - 1); } },
-
-        play:  { phase: 'playing:play', when: myTurn,
-                 options: (ctx) => G.hands[ctx.from]
-                   .filter(c => canPlay(ctx.from, c))
-                   .map(c => ({ card: { c: c.c, v: c.v } })),
-                 run: (ctx) => {
-                   const card = ctx.msg.card;
-                   if (!card || !canPlay(ctx.from, card) || !removeFromHand(ctx.from, card)) return;
-                   G.routes[ctx.from][card.c].push(card);
-                   G.routes[ctx.from][card.c].sort((a,b)=>a.v-b.v);
-                   G.banner = G.names[ctx.from]+' played '+cardLabel(card)+' on '+card.c;
-                   G.lastPlay = { pid:ctx.from, color:card.c, n:(G.playSeq=(G.playSeq||0)+1) };
-                   G.sub = 'draw';
-                 } },
-
-        discard: { phase: 'playing:play', when: myTurn,
-                 options: (ctx) => G.hands[ctx.from].map(c => ({ card: { c: c.c, v: c.v } })),
-                 run: (ctx) => {
-                   const card = ctx.msg.card;
-                   if (!card || !G.discards[card.c] || !removeFromHand(ctx.from, card)) return;
-                   G.discards[card.c].push(card);
-                   G.lastDiscard = { pid:ctx.from, color:card.c };
-                   G.banner = G.names[ctx.from]+' discarded '+cardLabel(card);
-                   G.sub = 'draw';
-                 } },
-
-        draw:  { phase: 'playing:draw', when: myTurn,
-                 options: () => [{ from: 'deck' }].concat(drawableColors().map(c => ({ from: c }))),
-                 run: (ctx) => {
-                   const src = ctx.msg.from;
-                   let card = null;
-                   if (src === 'deck') card = G.deck.pop();
-                   else if (G.discards[src] && G.discards[src].length
-                            && !(G.lastDiscard && G.lastDiscard.pid===ctx.from && G.lastDiscard.color===src)) {
-                     card = G.discards[src].pop();
-                   }
-                   if (!card) return;
-                   G.hands[ctx.from].push(card);
-                   G.lastDiscard = null;
-                   if (G.deck.length === 0) { endRound(); return; }
-                   G.turn = G.order.find(id => id !== ctx.from);
-                   G.sub = 'play';
-                   G.banner = G.names[G.turn]+"'s turn";
-                 } }
-      }
-    });
-  }
-
-  function endRound() {
-    const detail = {};
-    G.order.forEach(id => { detail[id] = roundScore(id); G.totals[id] += detail[id]; });
-    G.lastRound = detail;
-    if (G.round >= ROUNDS) {
-      const ranked = G.order.slice().sort((a,b)=>G.totals[b]-G.totals[a]);
-      G.phase = 'gameOver';
-      Table.endGame({
-        winnerId: ranked[0],
-        standings: ranked.map(id => ({ playerId:id, score:G.totals[id],
-          detail: (G.lastRound[id]>=0?'+':'')+G.lastRound[id]+' final round' }))
-      });
-    } else {
-      G.phase = 'roundEnd';
-      G.banner = 'Round '+G.round+' complete';
+  // ---------- rules: SUMMIT_CORE, below — pure, so harness/explore.mjs walks every state ----------
+  // The shell runs the core: it routes intents, sends each phone its own hand
+  // privately ({t:'private'}) and then the public board ({t:'state'}), and ends the
+  // game when the core says it's over. A hand always changes together with the
+  // public handCounts, so the private view only needs storing: the public state
+  // that follows it draws the screen.
+  FR.mountGame(SUMMIT_CORE, Table, {
+    onWaiting: () => { view = null; render(); },
+    onPrivate: (p) => { myHand = (p && p.hand) ? p.hand.slice() : []; },
+    onState: (pub, priv) => {
+      view = pub;
+      if (priv && priv.hand) myHand = priv.hand.slice();
+      sel = null; render();
     }
-  }
-
-  function publicState() {
-    return {
-      phase:G.phase, round:G.round, banner:G.banner, turn:G.turn, sub:G.sub,
-      deckCount:G.deck.length,
-      lastPlay:G.lastPlay||null,
-      totals:{...G.totals}, lastRound:G.lastRound||null,
-      names:{...G.names}, emojis:{...G.emojis}, order:G.order.slice(),
-      routes: JSON.parse(JSON.stringify(G.routes)),
-      discards: Object.fromEntries(ROUTES.map(r =>
-        [r.k, { top: G.discards[r.k].length ? G.discards[r.k][G.discards[r.k].length-1] : null,
-                count: G.discards[r.k].length }])),
-      blocked: G.lastDiscard,
-      handCounts: Object.fromEntries(G.order.map(id => [id, G.hands[id].length])),
-    };
-  }
-  function syncAll() {
-    const s = publicState();
-    Table.broadcast({ t:'state', s });
-    G.order.forEach(id => {
-      if (id === MY) { myHand = G.hands[id].slice(); }
-      else Table.sendTo(id, { t:'hand', hand:G.hands[id] });
-    });
-    view = s; sel = null; render();
-  }
-
-  // ---------- wiring ----------
-  if (Table.isHost) {
-    Table.onStart(players => { initGame(players); table = buildTable(); syncAll(); });
-    Table.onMessage((from, msg) => { if (table) table.handle(from, msg); });
-  } else {
-    Table.onStart(() => { view = null; render(); });
-    Table.onMessage((_f, msg) => {
-      if (msg.t === 'state') { view = msg.s; sel = null; render(); }
-      else if (msg.t === 'hand') { myHand = msg.hand; render(); }
-    });
-  }
+  });
 
   // ---------- rendering ----------
   const R = k => ROUTES.find(r=>r.k===k);
   const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-  function cardLabel(card){ return card.v===0 ? '⭐' : String(card.v); }
+  const cardLabel = summitCardLabel;
 
   // No animation classes are baked into this string — the route that was just
   // played on is found by [data-owner]/[data-route] after render and popped by
@@ -236,13 +54,7 @@ function createGame(Table, root) {
       </div>`;
     }).join('') + `</div>`;
   }
-  function routeScoreView(pile) {
-    if (!pile.length) return 0;
-    const wagers = pile.filter(x=>x.v===0).length;
-    let s = (pile.reduce((a,x)=>a+x.v,0) - 20) * (1 + wagers);
-    if (pile.length >= 8) s += 20;
-    return s;
-  }
+  const routeScoreView = summitRouteScore;
 
   /**
    * Nothing on a phone scrolls. A hand heavy in one route — six reef cards — is taller
@@ -383,11 +195,234 @@ function createGame(Table, root) {
       else if (a==='next') Table.send({ t:'next' });
     });
   }
-  function canPlayView(card) {
-    const pile = view.routes[MY][card.c];
-    if (card.v === 0) return pile.every(x => x.v === 0);
-    return card.v > Math.max(0, ...pile.map(x => x.v));
-  }
+  const canPlayView = card => summitCanPlay(view.routes[MY], card);
 
   render();
 }
+
+/* ====================================================================== *
+ * SUMMIT — the rules, as a pure core.
+ *
+ * Every function below takes plain data and returns plain data: no Table, no DOM,
+ * no clock. The shuffle is a seeded stream carried IN the state (`rng`), the deck
+ * is an FR.pure.deck, and each hand is a private view — so a state is everything,
+ * and harness/explore.mjs can visit every state a table can reach.
+ *
+ * A turn is two steps — play or discard a card, THEN draw one — and the sub-step
+ * rides in the phase string ('playing:play' / 'playing:draw') so the guards gate on
+ * it directly. There are no timers: SUMMIT waits for its players.
+ * ====================================================================== */
+var SUMMIT_ROUTES = [
+  { k:'glacier', icon:'❄️', color:'#5aa0e0' },
+  { k:'volcano', icon:'🌋', color:'#e0564b' },
+  { k:'jungle',  icon:'🦜', color:'#43b06b' },
+  { k:'desert',  icon:'🏜️', color:'#d99a2e' },
+  { k:'reef',    icon:'🐠', color:'#9b6ee0' }
+];
+var SUMMIT_ROUNDS = 3;
+var SUMMIT_HAND = 8;
+
+function summitCardLabel(card) { return card.v === 0 ? '⭐' : String(card.v); }
+
+/** 60 cards: per route, three ⭐ wagers (v 0) and the numbers 2–10. */
+function summitBuildDeck() {
+  var d = [];
+  SUMMIT_ROUTES.forEach(function (r) {
+    for (var i = 0; i < 3; i++) d.push({ c: r.k, v: 0 });
+    for (var v = 2; v <= 10; v++) d.push({ c: r.k, v: v });
+  });
+  return d;
+}
+
+/** A route never started is worth nothing; otherwise (numbers − 20) × (1 + wagers), +20 for eight cards. */
+function summitRouteScore(pile) {
+  if (!pile || !pile.length) return 0;
+  var wagers = pile.filter(function (x) { return x.v === 0; }).length;
+  var sum = pile.reduce(function (a, x) { return a + x.v; }, 0);
+  var s = (sum - 20) * (1 + wagers);
+  if (pile.length >= 8) s += 20;
+  return s;
+}
+
+/** A card climbs its route: a wager only before any number, a number only above the highest. */
+function summitCanPlay(routes, card) {
+  // A malformed card — an unknown colour, a missing value — is refused, not
+  // dereferenced: the host trusts nothing from the wire.
+  if (!card || typeof card !== 'object' || typeof card.v !== 'number' || !routes ||
+      !Object.prototype.hasOwnProperty.call(routes, card.c)) return false;
+  var pile = routes[card.c];
+  if (card.v === 0) return pile.every(function (x) { return x.v === 0; });
+  var maxNum = Math.max.apply(null, [0].concat(pile.map(function (x) { return x.v; })));
+  return card.v > maxNum;
+}
+
+function summitHandIndex(hand, card) {
+  if (!card || typeof card !== 'object' || !hand) return -1;
+  for (var i = 0; i < hand.length; i++) if (hand[i].c === card.c && hand[i].v === card.v) return i;
+  return -1;
+}
+
+function summitMyTurn(ctx) { return ctx.from === ctx.state.turn; }
+
+/** The discard piles the player on turn may draw from: not empty, and not the one they just fed. */
+function summitDrawable(s) {
+  return SUMMIT_ROUTES.map(function (r) { return r.k; }).filter(function (c) {
+    return s.discards[c].length && !(s.lastDiscard && s.lastDiscard.pid === s.turn && s.lastDiscard.color === c);
+  });
+}
+
+/** Shuffle a fresh deck and deal both hands. The round's first player alternates. */
+function summitStartRound(s) {
+  var rng = FR.rng(s.rng);
+  var deck = FR.pure.deck.init(summitBuildDeck(), rng);
+  s.hands = {}; s.routes = {}; s.discards = {};
+  SUMMIT_ROUTES.forEach(function (r) { s.discards[r.k] = []; });
+  s.order.forEach(function (id) {
+    var dealt = FR.pure.deck.drawMany(deck, SUMMIT_HAND, rng);
+    deck = dealt.deck;
+    s.hands[id] = dealt.cards;
+    s.routes[id] = {};
+    SUMMIT_ROUTES.forEach(function (r) { s.routes[id][r.k] = []; });
+  });
+  s.deck = deck;
+  s.rng = rng.state();
+  s.turn = s.order[(s.round - 1) % 2];
+  s.sub = 'play';
+  s.lastDiscard = null;                 // {pid, color} — can't re-draw it the same turn
+  s.phase = 'playing';
+  s.banner = 'Round ' + s.round + ' — ' + s.names[s.turn] + ' starts';
+  return s;
+}
+
+/** The deck ran out: score both expeditions; the third round ends the game. */
+function summitEndRound(s) {
+  var detail = {};
+  s.order.forEach(function (id) {
+    detail[id] = SUMMIT_ROUTES.reduce(function (a, r) { return a + summitRouteScore(s.routes[id][r.k]); }, 0);
+    s.totals[id] += detail[id];
+  });
+  s.lastRound = detail;
+  if (s.round >= SUMMIT_ROUNDS) {
+    s.phase = 'gameOver';
+  } else {
+    s.phase = 'roundEnd';
+    s.banner = 'Round ' + s.round + ' complete';
+  }
+  return s;
+}
+
+var SUMMIT_CORE = FR.defineGame({
+  id: 'summit',
+
+  init: function (players, seed) {
+    var s = { order: players.map(function (p) { return p.id; }), names: {}, emojis: {}, totals: {},
+              round: 1, lastPlay: null, playSeq: 0, lastRound: null, rng: seed >>> 0 };
+    players.forEach(function (p) { s.names[p.id] = p.name; s.emojis[p.id] = p.emoji; s.totals[p.id] = 0; });
+    return summitStartRound(s);
+  },
+
+  phase: function (s) { return s.phase === 'playing' ? ('playing:' + s.sub) : s.phase; },
+  players: function (s) { return s.order; },   // a stale or unseated id can't send anything
+
+  intents: {
+    next: { host: true, phase: 'roundEnd',
+            step: function (ctx) { ctx.state.round++; return summitStartRound(ctx.state); } },
+
+    play: { phase: 'playing:play',
+            when: function (ctx) {
+              var s = ctx.state, card = ctx.msg.card;
+              return summitMyTurn(ctx) && summitHandIndex(s.hands[ctx.from], card) >= 0 &&
+                     summitCanPlay(s.routes[ctx.from], card);
+            },
+            options: function (ctx) {
+              return (ctx.state.hands[ctx.from] || []).map(function (c) { return { card: { c: c.c, v: c.v } }; });
+            },
+            step: function (ctx) {
+              var s = ctx.state, card = ctx.msg.card;
+              var hand = s.hands[ctx.from];
+              var played = hand.splice(summitHandIndex(hand, card), 1)[0];
+              var pile = s.routes[ctx.from][played.c];
+              pile.push(played);
+              pile.sort(function (a, b) { return a.v - b.v; });
+              s.banner = s.names[ctx.from] + ' played ' + summitCardLabel(played) + ' on ' + played.c;
+              s.playSeq += 1;
+              s.lastPlay = { pid: ctx.from, color: played.c, n: s.playSeq };
+              s.sub = 'draw';
+            } },
+
+    discard: { phase: 'playing:play',
+               when: function (ctx) { return summitMyTurn(ctx) && summitHandIndex(ctx.state.hands[ctx.from], ctx.msg.card) >= 0; },
+               options: function (ctx) {
+                 return (ctx.state.hands[ctx.from] || []).map(function (c) { return { card: { c: c.c, v: c.v } }; });
+               },
+               step: function (ctx) {
+                 var s = ctx.state, hand = s.hands[ctx.from];
+                 var card = hand.splice(summitHandIndex(hand, ctx.msg.card), 1)[0];
+                 s.discards[card.c].push(card);
+                 s.lastDiscard = { pid: ctx.from, color: card.c };
+                 s.banner = s.names[ctx.from] + ' discarded ' + summitCardLabel(card);
+                 s.sub = 'draw';
+               } },
+
+    draw: { phase: 'playing:draw',
+            when: function (ctx) {
+              var s = ctx.state, src = ctx.msg.from;
+              if (!summitMyTurn(ctx)) return false;
+              if (src === 'deck') return FR.pure.deck.left(s.deck) > 0;
+              return summitDrawable(s).indexOf(src) >= 0;
+            },
+            options: function (ctx) {
+              return [{ from: 'deck' }].concat(summitDrawable(ctx.state).map(function (c) { return { from: c }; }));
+            },
+            step: function (ctx) {
+              var s = ctx.state, src = ctx.msg.from, card;
+              if (src === 'deck') {
+                var d = FR.pure.deck.draw(s.deck);
+                s.deck = d.deck; card = d.card;
+              } else {
+                card = s.discards[src].pop();
+              }
+              s.hands[ctx.from].push(card);
+              s.lastDiscard = null;
+              if (FR.pure.deck.left(s.deck) === 0) return summitEndRound(s);
+              s.turn = s.order[0] === ctx.from ? s.order[1] : s.order[0];
+              s.sub = 'play';
+              s.banner = s.names[s.turn] + "'s turn";
+            } }
+  },
+
+  publicView: function (s) {
+    var discards = {};
+    SUMMIT_ROUTES.forEach(function (r) {
+      var p = s.discards[r.k];
+      discards[r.k] = { top: p.length ? p[p.length - 1] : null, count: p.length };
+    });
+    var handCounts = {};
+    s.order.forEach(function (id) { handCounts[id] = s.hands[id].length; });
+    return {
+      phase: s.phase, round: s.round, banner: s.banner, turn: s.turn, sub: s.sub,
+      deckCount: FR.pure.deck.left(s.deck),
+      lastPlay: s.lastPlay, totals: s.totals, lastRound: s.lastRound,
+      names: s.names, emojis: s.emojis, order: s.order,
+      routes: s.routes, discards: discards,
+      blocked: s.lastDiscard, handCounts: handCounts
+    };
+  },
+
+  // Your hand, and only yours.
+  privateView: function (s, playerId) {
+    return s.hands[playerId] ? { hand: s.hands[playerId] } : null;
+  },
+
+  terminal: function (s) {
+    if (s.phase !== 'gameOver') return null;
+    var ranked = s.order.slice().sort(function (a, b) { return s.totals[b] - s.totals[a]; });
+    return {
+      winnerId: ranked[0],
+      standings: ranked.map(function (id) {
+        return { playerId: id, score: s.totals[id],
+                 detail: (s.lastRound[id] >= 0 ? '+' : '') + s.lastRound[id] + ' final round' };
+      })
+    };
+  }
+});

@@ -48,7 +48,6 @@ import { readdirSync, existsSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { runGame, REPO, loadBundle, defaultScreens, scrubClocks } from './runner.mjs';
-import { discoverIntents, candidateValues, buildMessage } from './intents.mjs';
 
 /* A tiny seeded RNG, same algorithm as FR.rng, so bot choices replay. */
 export function rng(seed) {
@@ -66,6 +65,36 @@ export function rng(seed) {
 }
 
 const HOSTILE_INTENTS = ['flip', 'bank', 'next', 'target', 'tap', 'go', 'ready', 'skip', '', 'nonsense'];
+
+/**
+ * Something no UI offered. Shapes, roughly a third each: a real intent's name with a
+ * move someone ELSE may make right now (the right message from the wrong player, or
+ * another intent's arguments under this name); a real intent with one argument
+ * corrupted (a number off by one, a string swapped, a field dropped); and junk.
+ */
+function hostileMessage(r, table, ids, declared) {
+  const roll = r();
+  const legalSomewhere = ids.flatMap(id => table.legalMoves(id) || []);
+  if (roll < 0.35 && legalSomewhere.length) {
+    const m = { ...r.pick(legalSomewhere) };
+    if (r() < 0.5 && declared.length) m.t = r.pick(declared).name;
+    return m;
+  }
+  if (roll < 0.7 && legalSomewhere.length) {
+    const m = { ...r.pick(legalSomewhere) };
+    const keys = Object.keys(m).filter(k => k !== 't');
+    if (keys.length) {
+      const k = r.pick(keys), v = m[k];
+      const pick = r.int(4);
+      if (pick === 0) delete m[k];
+      else if (typeof v === 'number') m[k] = pick === 1 ? v + 1 : pick === 2 ? -1 : String(v);
+      else if (typeof v === 'string') m[k] = pick === 1 ? v + 'x' : pick === 2 ? '' : 7;
+      else m[k] = pick === 1 ? null : { nope: true };
+    }
+    return m;
+  }
+  return r() < 0.5 && declared.length ? { t: r.pick(declared).name } : { t: r.pick(HOSTILE_INTENTS) };
+}
 
 /* Keys whose string values are STRUCTURE — a message's type, a refusal's reason, a
  * phase — not content. SCRAMBLE answers a bad word with `why: 'grid'`, and the word
@@ -192,13 +221,10 @@ export async function playOne(game, {
   // 500 turns a seat, never under 4000: FISHBOWL's bowl holds every player's phrases,
   // so a 16-seat game is honestly twice as long as an 8-seat one, not stuck.
   if (maxTurns == null) maxTurns = 500 * Math.max(8, ids.length);
-  // What this bundle can be sent. FR.host knows its own intent table; reading it out of
-  // the source with a regex is the fallback for a game that isn't built on it.
+  // What this bundle can be sent: the core's own intent table.
   const declared = table.intents();
-  const vocabulary = discoverIntents(table.source);
-  const vocab = declared
-    ? declared.filter(d => !d.hidden).map(d => d.name)
-    : vocabulary.map(v => v.fixed.t || v.fixed.type).filter(Boolean);
+  if (!declared) return { ok: false, why: 'not built on FR.defineGame + FR.mountGame — the playtest drives a game through its declared moves', turns: 0 };
+  const vocab = declared.filter(d => !d.hidden).map(d => d.name);
   let turns = 0, idleStreak = 0;
   const uiChecked = {};
   const dropped = new Set();
@@ -332,55 +358,15 @@ export async function playOne(game, {
         }
       }
 
-      // Best case: the game is built on FR.host and can simply TELL us what's legal.
-      // No DOM, no guessing, and every move offered is one the host will accept — which
-      // is what makes a game with two-step selection or typed input fuzzable at all.
+      // The core TELLS us what's legal: no DOM, no guessing, and every move offered is
+      // one the host will accept — which is what makes a game with two-step selection or
+      // typed input fuzzable at all.
       if (legal && legal.length) {
         try { table.send(id, r.pick(legal)); } catch (e) {
           return fail(`threw on a declared-legal move from ${id}: ${e.message}`);
         }
         acted = true;
-        continue;
       }
-      if (legal) continue;      // FR.host game with nothing legal for this player yet
-
-      // First choice: CLICK something the game rendered and wired up itself. That runs
-      // the game's own handler, so selection state (pick a card, then play it) and any
-      // client-side validation happen exactly as they would under a thumb.
-      const live = table.clickable(id).filter(h => h.onclick);
-      if (live.length && r() < 0.85) {
-        try { table.press(id, r.pick(live)); } catch (e) {
-          return fail(`threw on a click from ${id}: ${e.message}`);
-        }
-        acted = true;
-        continue;
-      }
-
-      const acts = table.actions(id);
-      let msg = null;
-      if (acts.length) {
-        const choice = r.pick(acts);
-        // The DOM says WHICH action is available; the discovered vocabulary says what
-        // FIELDS it carries. SUMMIT's button is data-act="play" but the intent is
-        // {t:'play', card:…} — sending the bare verb is rejected forever, which looked
-        // like the game hanging.
-        const spec = vocabulary.find(v => v.fixed.t === choice.act || v.fixed.type === choice.act);
-        msg = spec
-          ? buildMessage(spec, candidateValues(table.handles(id), ids), r.pick)
-          : { t: choice.act };
-        if (choice.id) msg.id = choice.id;
-      } else if (vocabulary.length) {
-        // Nothing labelled on screen — fall back to the discovered vocabulary, filling
-        // dynamic fields from the data-* values currently rendered for this player.
-        const intent = r.pick(vocabulary);
-        if (intent.fixed.t === 'hello' || intent.fixed.type === 'hello') continue;
-        msg = buildMessage(intent, candidateValues(table.handles(id), ids), r.pick);
-      }
-      if (!msg) continue;
-      try { table.send(id, msg); } catch (e) {
-        return fail(`threw on intent ${JSON.stringify(msg)} from ${id}: ${e.message}`);
-      }
-      acted = true;
     }
 
     // The shell pauses every phone when an app backgrounds or a call lands mid-game.
@@ -459,13 +445,9 @@ export async function playOne(game, {
     if (hostile) {
       // Nobody impersonates the player whose phone is being compared.
       const from = r.pick(ids.filter(id => !reconnect || id !== reconnectWho).concat(['ghost-id']));
-      const wild = r() < 0.5 && vocabulary.length
-        ? buildMessage(r.pick(vocabulary), candidateValues(table.handles(r.pick(ids)), ids), r.pick)
-        : (r() < 0.5 && declared && declared.length
-            ? { t: r.pick(declared).name }
-            : { t: r.pick(HOSTILE_INTENTS) });
+      const wild = hostileMessage(r, table, ids, declared);
       // The invariant that matters most here: a REFUSED intent must change nothing.
-      // FR.host records every refusal, so if OUR intent is the newest refusal and the
+      // mountGame records every refusal, so if OUR intent is the newest refusal and the
       // state the host publishes moved anyway, something mutated state outside the
       // reducer's guards — an unguarded onMessage branch, a publish in the wrong
       // place. That is exactly the class of bug that lets one stray tap corrupt a
@@ -613,7 +595,7 @@ export async function playOne(game, {
            pausedAt, pauseAt, toggled, phases: phasesOf(table) };
 }
 
-/** How many intents the host has ever refused, or null for a game not on FR.host. */
+/** How many intents the host has ever refused. */
 function refusedTotal(table) { return table.refusedTotal(); }
 
 /** Phases the host published, in the order first seen. */

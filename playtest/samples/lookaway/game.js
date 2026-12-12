@@ -1,13 +1,13 @@
 function createGame(Table, root){
   const MY = Table.me.id;
-  let view = null, G = null, myPick = null, tick = null;
+  let view = null, priv = null, clock = null, tick = null;
+  // The arrow I tapped, before the host's echo (privateView) comes back. A phone
+  // rebuilt from the history has lost this; the echo is what brings it back.
+  let localPick = null, localRound = 0;
   const DIRS = [
     {k:'up',    ic:'⬆️'}, {k:'left', ic:'⬅️'}, {k:'ctr', ic:'⏺️'},
     {k:'right', ic:'➡️'}, {k:'down', ic:'⬇️'}
   ];
-  // Seeded from the table so a round can be replayed exactly.
-  const rng = FR.rng(Table.seed);
-  const pick = a=>rng.pick(a);
   const esc = s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
   const dic = k=>{ const d=DIRS.find(x=>x.k===k); return d?d.ic:''; };
 
@@ -21,106 +21,28 @@ function createGame(Table, root){
   let seenRevealRound = 0;   // round whose reveal we already scored
   let seenLooker = null;     // looker at the previous render
 
-  // ---------- host ----------
-  function initGame(players){
-    clock.start();
-    G = {order:players.map(p=>p.id), names:{}, emojis:{}, lives:{},
-         phase:'ready', round:0, banner:'Get ready to dodge!', lookerIdx:-1, reveal:false, win:4200};
-    players.forEach(p=>{G.names[p.id]=p.name; G.emojis[p.id]=p.emoji; G.lives[p.id]=3;});
-  }
-  const withLives = ()=>G.order.filter(id=>G.lives[id]>0);
-  function nextRound(){
-    if(withLives().length<=1){ finish(); return; }
-    G.round++;
-    do{ G.lookerIdx=(G.lookerIdx+1)%G.order.length; } while(G.lives[G.order[G.lookerIdx]]<=0);
-    G.looker = G.order[G.lookerIdx];
-    G.picks = {}; G.reveal = false; G.phase = 'pick';
-    G.banner = '👀 ' + G.names[G.looker] + ' is looking!';
-    G.pickEnds = clock.deadlineIn(G.win/1000);
-    timer.after('round', G.win, resolve);
-    // Stream the clock while the window is open. A phone extrapolates from the last
-    // state it was handed, and one rebuilt from the history was last handed the
-    // round's FIRST state: its bar read full with a fraction of the window left.
-    timer.every('clock', 250, syncAll);
-    syncAll();
-  }
-  // The move space. Everyone picks SIMULTANEOUSLY here — there is no turn to key off,
-  // and the choice is one of five directions — so `options` enumerates the directions
-  // and `when` says who still has a life and hasn't already chosen.
-  const timer = FR.timers();
-  // The pick window's countdown is anchored to the host's clock (FR.clock), so
-  // a phone rebuilt mid-round shows the same shrinking bar as everyone else.
-  const clock = FR.clock(Table.isHost ? timer : null);
-  let table = null;
-  function buildTable(){
-    return FR.host({
-      state:G, players:G.order, timers:timer, hostId:MY,
-      phase:()=>G.phase,
-      publish:syncAll,
-      intents:{
-        go:    { host:true, phase:'ready', run:()=>nextRound() },
-        look:  { phase:'pick',
-                 when:(ctx)=> G.lives[ctx.from]>0 && G.picks[ctx.from]==null,
-                 options:()=> DIRS.map(d=>({dir:d.k})),
-                 run:(ctx)=>{
-                   if(!DIRS.some(d=>d.k===ctx.msg.dir)) return;   // never trust the wire
-                   G.picks[ctx.from] = ctx.msg.dir;
-                   // Tell the picker (only them) what the host has them down for: a phone
-                   // rebuilt from the history has lost its own memory of the pick, and
-                   // this is how it comes back locked in on the same arrow.
-                   if(ctx.from!==MY) Table.sendTo(ctx.from, {t:'picked', dir:ctx.msg.dir});
-                   if(Object.keys(G.picks).length === withLives().length) resolve();
-                 } }
-      }
-    });
-  }
-  function resolve(){
-    timer.cancel('round'); timer.cancel('clock');
-    withLives().forEach(id=>{ if(G.picks[id]==null) G.picks[id]=pick(DIRS).k; });   // auto for stragglers
-    const ld = G.picks[G.looker], caught = [];
-    withLives().forEach(id=>{ if(id!==G.looker && G.picks[id]===ld){ G.lives[id]--; caught.push(id); } });
-    G.reveal = true; G.phase = 'reveal';
-    G.banner = caught.length ? ('😵 caught: ' + caught.map(id=>G.emojis[id]).join(' '))
-                             : '😅 everyone looked away!';
-    syncAll();
-    if(withLives().length<=1) timer.after('finish', 1600, finish);
-    else timer.after('next', 2000, nextRound);
-  }
-  function finish(){
-    timer.cancelAll();
-    G.phase='over';
-    const r = FR.standings.byScore(G.lives, { detail:(id,n)=>'❤️ '+n });
-    Table.endGame({winnerId:r.winnerId, standings:r.standings});
-  }
-  function publicState(){
-    return {phase:G.phase, banner:G.banner, round:G.round, looker:G.looker, win:G.win,
-      now:clock.now(), pickEnds:G.pickEnds||null,
-      lives:{...G.lives}, names:G.names, emojis:G.emojis, order:G.order,
-      picks:G.reveal?{...G.picks}:null};
-  }
-  function syncAll(){ const s=publicState(); Table.broadcast({t:'state',s}); onState(s); }
-  const sameButNow = (a,b)=> JSON.stringify({...a, now:0}) === JSON.stringify({...b, now:0});
-  function onState(s){
-    const prev = view; view = s; clock.see(s);
-    // A clock tick moves nothing but `now`. The bar reads the clock by itself, and a
-    // redraw would swap the arrows out from under a thumb mid-pick.
-    if(prev && sameButNow(prev, s)) return;
-    if(s.phase==='pick' && (!prev || prev.phase!=='pick' || prev.round!==s.round)){
-      myPick = null; startLocalTimer();
-    }
-    render();
+  /** What the host has me down for this round, or what I just tapped. */
+  function myPick(){
+    const v = view;
+    if(!v || v.phase!=='pick') return null;
+    return (priv && priv.round===v.round && priv.dir) || (localRound===v.round ? localPick : null);
   }
 
-  if(Table.isHost){
-    Table.onStart(p=>{ initGame(p); table = buildTable(); syncAll(); });
-    Table.onMessage((f,m)=>{ if(table) table.handle(f,m); });
-  } else {
-    Table.onStart(()=>{ view=null; render(); });
-    Table.onMessage((_f,m)=>{
-      if(m.t==='state') onState(m.s);
-      else if(m.t==='picked'){ myPick = m.dir; render(); }
-    });
-  }
+  // ---------- rules: LOOKAWAY_CORE, below — pure, so harness/explore.mjs walks every state ----------
+  // The shell runs the core: it routes intents, arms the timers the core declares,
+  // streams the clock while the pick window is open, sends each phone its views and
+  // ends the game when the core says it's over.
+  FR.mountGame(LOOKAWAY_CORE, Table, {
+    onWaiting: ()=>{ view=null; render(); },
+    onState: (pub, p, ctx)=>{
+      const prev = view; view = pub; priv = p; clock = ctx.clock;
+      // A clock tick moves nothing but `now`. The bar reads the clock by itself, and a
+      // redraw would swap the arrows out from under a thumb mid-pick.
+      if(ctx.isTickOnly) return;
+      if(pub.phase==='pick' && (!prev || prev.phase!=='pick' || prev.round!==pub.round)) startLocalTimer();
+      render();
+    }
+  });
 
   function startLocalTimer(){
     clearInterval(tick);
@@ -138,6 +60,7 @@ function createGame(Table, root){
     if(!view){ root.innerHTML='<div class="big"><span class="wait">Peeking…</span></div>'; return; }
     const v = view;
     const meLooker = v.looker===MY, meAlive = v.lives[MY]>0;
+    const mine = myPick();
     let revealIds = [];     // dodgers shown in .rgrid, in render order
     let h =`<div class="hdr"><span class="brand">LOOK AWAY</span><span class="sub">round ${v.round}</span></div>`;
     h += `<div class="lives">` + v.order.map(id=>
@@ -153,13 +76,14 @@ function createGame(Table, root){
     } else if(v.phase==='pick'){
       h += `<div class="tbar"><i></i></div>`;
       h += `<div class="dirs">` + DIRS.map(d=>
-        `<button class="dir ${myPick===d.k?'picked':''}" data-d="${d.k}" ${meAlive?'':'disabled'}>${d.ic}</button>`).join('') + `</div>`;
+        `<button class="dir ${mine===d.k?'picked':''}" data-d="${d.k}" ${meAlive?'':'disabled'}>${d.ic}</button>`).join('') + `</div>`;
       h += meAlive
-        ? (myPick ? `<div class="wait">Locked ${dic(myPick)}</div>`
-                  : meLooker ? `<div class="hint"><b>You're looking 👁️</b> — pick where to look and try to catch someone!</div>`
-                             : `<div class="hint">Look <b>away</b> from ${esc(v.names[v.looker])}!</div>`)
+        ? (mine ? `<div class="wait">Locked ${dic(mine)}</div>`
+                : meLooker ? `<div class="hint"><b>You're looking 👁️</b> — pick where to look and try to catch someone!</div>`
+                           : `<div class="hint">Look <b>away</b> from ${esc(v.names[v.looker])}!</div>`)
         : `<div class="wait">💀 out of hearts — spectating</div>`;
-    } else if(v.phase==='reveal'){
+    } else if((v.phase==='reveal' || v.phase==='over') && v.picks){
+      // The game's final state stays on the last reveal until the shell shows results.
       const ld = v.picks[v.looker];
       revealIds = v.order.filter(id=>id!==v.looker && v.picks[id]!=null);
       h += `<div class="reveal"><div class="rlooker">${v.emojis[v.looker]} looked ${dic(ld)}</div><div class="rgrid">` +
@@ -179,7 +103,7 @@ function createGame(Table, root){
       // class must be re-applied; the haptic is gated to the moment it becomes YOURS.
       feel('turn', {el:lifeOf(v.looker), quiet: !(v.looker!==seenLooker && v.looker===MY)});
     }
-    if(v.phase==='reveal' && seenRevealRound!==v.round){
+    if((v.phase==='reveal' || v.phase==='over') && v.picks && seenRevealRound!==v.round){
       seenRevealRound = v.round;                             // once per round
       const ld = v.picks[v.looker];
       const rps = root.querySelectorAll('.rgrid .rp');       // index-aligned with revealIds
@@ -203,8 +127,130 @@ function createGame(Table, root){
 
     const g = root.querySelector('#go'); if(g) g.onclick=()=>Table.send({t:'go'});
     root.querySelectorAll('[data-d]').forEach(b=>{ if(!b.disabled) b.onclick=()=>{
-      if(myPick) return; myPick = b.dataset.d; Table.send({t:'look',dir:b.dataset.d}); render();
+      if(myPick()) return;
+      localPick = b.dataset.d; localRound = view.round;
+      Table.send({t:'look',dir:b.dataset.d}); render();
     };});
   }
   render();
+}
+
+/* ====================================================================== *
+ * LOOK AWAY — the rules, as a pure core.
+ *
+ * Plain data in, plain data out: no Table, no DOM, no clock of its own. The random
+ * stream that picks for stragglers is carried IN the state (`rng`), and the pick
+ * window's deadline is game time (`meta.now`), so a state is everything and
+ * harness/explore.mjs can walk every one a table reaches.
+ *
+ * Everyone picks SIMULTANEOUSLY — there is no turn to key off, and the choice is one
+ * of five directions — so `options` enumerates the directions and `when` says who
+ * still has a life and hasn't already chosen.
+ * ====================================================================== */
+var LOOKAWAY_DIRS = ['up', 'left', 'ctr', 'right', 'down'];
+var LOOKAWAY_LIVES = 3;
+
+var LOOKAWAY_CORE = FR.defineGame({
+  id: 'lookaway',
+
+  init: function (players, seed) {
+    var names = {}, emojis = {}, lives = {};
+    players.forEach(function (p) { names[p.id] = p.name; emojis[p.id] = p.emoji; lives[p.id] = LOOKAWAY_LIVES; });
+    return {
+      phase: 'ready', order: players.map(function (p) { return p.id; }),
+      names: names, emojis: emojis, lives: lives,
+      round: 0, lookerIdx: -1, looker: null, picks: {}, pickEnds: null, win: 4200,
+      banner: 'Get ready to dodge!', rng: seed >>> 0
+    };
+  },
+
+  phase: function (s) { return s.phase; },
+  players: function (s) { return s.order; },
+
+  intents: {
+    go: { host: true, phase: 'ready', step: function (ctx) { return nextRound(ctx.state, ctx.now); } },
+    look: {
+      phase: 'pick',
+      when: function (ctx) {
+        var s = ctx.state;
+        return s.lives[ctx.from] > 0 && s.picks[ctx.from] == null && LOOKAWAY_DIRS.indexOf(ctx.msg.dir) >= 0;
+      },
+      options: function () { return LOOKAWAY_DIRS.map(function (d) { return { dir: d }; }); },
+      step: function (ctx) {
+        var s = ctx.state;
+        s.picks[ctx.from] = ctx.msg.dir;
+        if (Object.keys(s.picks).length === withLives(s).length) return resolve(s);
+        return s;
+      }
+    }
+  },
+
+  // The pick window is keyed on the round, so it is armed once per round and a pick
+  // never restarts it. The reveal holds the table for a beat before the next round.
+  timers: function (s) {
+    if (s.phase === 'pick') return { round: { key: s.round, delayMs: s.win } };
+    if (s.phase === 'reveal') return withLives(s).length <= 1 ? { finish: 1600 } : { next: 2000 };
+    return {};
+  },
+
+  // Stream the clock while the window is open. A phone extrapolates from the last
+  // state it was handed, and one rebuilt from the history was last handed the
+  // round's FIRST state: its bar read full with a fraction of the window left.
+  clockStreamMs: function (s) { return s.phase === 'pick' ? 250 : 0; },
+
+  onTimer: function (ctx) {
+    var s = ctx.state;
+    if (ctx.name === 'round') return resolve(s);
+    if (ctx.name === 'next') return nextRound(s, ctx.now);
+    if (ctx.name === 'finish') { s.phase = 'over'; return s; }
+    return s;
+  },
+
+  publicView: function (s, meta) {
+    return { phase: s.phase, banner: s.banner, round: s.round, looker: s.looker, win: s.win,
+      now: meta.now, pickEnds: s.pickEnds,
+      lives: s.lives, names: s.names, emojis: s.emojis, order: s.order,
+      // Which way anyone looked waits for the reveal.
+      picks: (s.phase === 'reveal' || s.phase === 'over') ? s.picks : null };
+  },
+
+  // Each player's own pick, echoed back to them only: a phone rebuilt from the history
+  // has lost its own memory of the tap, and this brings it back locked in on the arrow.
+  privateView: function (s, playerId) {
+    if (s.phase !== 'pick' || s.picks[playerId] == null) return null;
+    return { round: s.round, dir: s.picks[playerId] };
+  },
+
+  terminal: function (s) {
+    if (s.phase !== 'over') return null;
+    var r = FR.standings.byScore(s.lives, { detail: function (id, n) { return '❤️ ' + n; } });
+    return { winnerId: r.winnerId, standings: r.standings };
+  }
+});
+
+function withLives(s) { return s.order.filter(function (id) { return s.lives[id] > 0; }); }
+
+/** Hand the stare to the next player with a life left and open the pick window. */
+function nextRound(s, now) {
+  if (withLives(s).length <= 1) { s.phase = 'over'; return s; }
+  s.round += 1;
+  do { s.lookerIdx = (s.lookerIdx + 1) % s.order.length; } while (s.lives[s.order[s.lookerIdx]] <= 0);
+  s.looker = s.order[s.lookerIdx];
+  s.picks = {}; s.phase = 'pick';
+  s.banner = '👀 ' + s.names[s.looker] + ' is looking!';
+  s.pickEnds = now + s.win;
+  return s;
+}
+
+/** Close the window: pick for stragglers, then everyone who matched the looker loses a life. */
+function resolve(s) {
+  var r = FR.rng(s.rng);
+  withLives(s).forEach(function (id) { if (s.picks[id] == null) s.picks[id] = r.pick(LOOKAWAY_DIRS); });
+  s.rng = r.state();
+  var ld = s.picks[s.looker], caught = [];
+  withLives(s).forEach(function (id) { if (id !== s.looker && s.picks[id] === ld) { s.lives[id]--; caught.push(id); } });
+  s.phase = 'reveal';
+  s.banner = caught.length ? ('😵 caught: ' + caught.map(function (id) { return s.emojis[id]; }).join(' '))
+                           : '😅 everyone looked away!';
+  return s;
 }

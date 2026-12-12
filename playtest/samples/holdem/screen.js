@@ -11,7 +11,7 @@
  * Hole cards. Not because this file is careful, but because it is never given
  * them: the host deals with `Table.sendTo` and a screen receives only broadcasts.
  * The one message type read below is the public `{t:'state'}`. The host's private
- * deal is `{t:'hole'}` and nothing here looks at it — which is exactly what the
+ * deal (the core's privateView) is `{t:'private'}` and nothing here looks at it — which is exactly what the
  * screen harness probes, by handing this file the private payload anyway and
  * again with every string replaced by a sentinel.
  *

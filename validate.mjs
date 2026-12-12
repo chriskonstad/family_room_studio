@@ -20,7 +20,6 @@
  * Warnings never fail the run — they're style, not correctness.
  */
 import { readFileSync, readdirSync, existsSync, statSync, writeFileSync } from 'node:fs';
-import { discoverIntents } from './harness/intents.mjs';
 import { join, basename, extname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
@@ -272,22 +271,6 @@ export function validateBundle(dir, { strict = false } = {}) {
       // no built-in game has a code-position Date.now() left.
       (strict ? err : warn)(`${f.rel}:${dateLine} uses Date.now() — host game state must never be derived from wall-clock deltas (timers freeze across a pause, the wall clock doesn't); drive host timing from FR.timers, countdowns from FR.clock, and keep Date.now() to client display only`);
     }
-    // An intent that carries arguments but declares no `options` can't be enumerated
-    // by legalMoves, so the headless harness can't fuzz it — it can only mash the DOM
-    // and hope. `hidden` is the honest opt-out for free text (pair it with a bot.mjs).
-    if (/FR\.host\s*\(/.test(src)) {
-      for (const intent of discoverIntents(src)) {
-        const name = intent.fixed.t || intent.fixed.type;
-        if (!name || name === 'hello') continue;
-        const argful = intent.dynamic.length > 0
-          || Object.keys(intent.fixed).filter(k => k !== 't' && k !== 'type').length > 0;
-        if (!argful) continue;
-        const spec = new RegExp(name + '\\s*:\\s*\\{[\\s\\S]{0,300}?\\b(options|hidden)\\b');
-        if (!spec.test(src)) {
-          warn(`${f.rel}: intent '${name}' carries arguments but its FR.host spec declares no options — legalMoves can't enumerate it, so it can't be fuzzed headlessly (declare options, or hidden plus a bot.mjs)`);
-        }
-      }
-    }
     // Connections are the shell's job, not the game's. A dropped phone pauses the table
     // and comes back caught up — every message, in order, exactly once — so a game has
     // no departure to handle and nothing to resync. Code that tries is code that can
@@ -309,6 +292,17 @@ export function validateBundle(dir, { strict = false } = {}) {
     // The SDK is injected; a bundle shipping its own copy would shadow it.
     if (/window\.Table\s*=/.test(src)) {
       err(`${f.rel} assigns window.Table — the shell injects the SDK; a bundle must not define it`);
+    }
+  }
+
+  // One way to write a game: the rules as a pure core (FR.defineGame), run by
+  // FR.mountGame. That is what harness/explore.mjs walks state by state, what
+  // tla/FRRunner.tla models, and what the playtest drives through declared moves — a
+  // game with its own hand-written Table.onMessage host gets none of it.
+  {
+    const code = sources.map(f => scriptViews(readFileSync(f.path, 'utf8'), extname(f.rel)).codeOnly).join('\n');
+    if (!/\bFR\s*\.\s*defineGame\s*\(/.test(code) || !/\bFR\s*\.\s*mountGame\s*\(/.test(code)) {
+      (strict ? err : warn)('the game is not built on FR.defineGame + FR.mountGame — write the rules as a pure core and mount it (see FR-GAME.md); nothing else can be explored, model-checked or fuzzed');
     }
   }
 

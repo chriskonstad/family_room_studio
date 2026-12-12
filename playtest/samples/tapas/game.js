@@ -3,22 +3,202 @@
    time, then hands rotate. Digital superpower: no physical passing, picks are
    revealed together, and scoring is automatic. Host authoritative. */
 
+/* ====================================================================== *
+ * TAPAS — the rules, as a pure core.
+ *
+ * Every function below takes plain data and returns plain data: no Table, no DOM,
+ * no clock. The shuffle is a seeded stream carried IN the state (`rng`), so a state
+ * is everything — the same state and pick always give the same next state. That is
+ * what lets harness/explore.mjs walk every state a table can reach.
+ *
+ * Everyone drafts at once, so there is no turn: `pick` is open to every seated
+ * player who hasn't picked yet, and the step that gets the LAST pick resolves the
+ * whole table together. Each hand is a secret, so it travels in privateView.
+ * ====================================================================== */
+var TAPAS_ROUNDS = 3;
+var TAPAS_HAND_SIZE = { 2: 10, 3: 9, 4: 8, 5: 7 };
+
+// Card set (counts tuned to a 58-card deck)
+var TAPAS_TYPES = {
+  croqueta: { ic:'🥔', nm:'Croqueta',   sc:'pair = 5',           n:12 },
+  skewer:   { ic:'🍢', nm:'Skewer',     sc:'set of 3 = 10',      n:12 },
+  gambas:   { ic:'🍤', nm:'Gambas',     sc:'1, 3, 6, 10, 15…',   n:10 },
+  tortilla1:{ ic:'🍳', nm:'Tortilla ×1', sc:'1 pt',              n:5  },
+  tortilla2:{ ic:'🍳', nm:'Tortilla ×2', sc:'2 pts',             n:5  },
+  tortilla3:{ ic:'🍳', nm:'Tortilla ×3', sc:'3 pts',             n:4  },
+  aioli:    { ic:'🧄', nm:'Aioli',      sc:'×3 next tortilla',   n:5  },
+  churro:   { ic:'🥨', nm:'Churro',     sc:'most +6, least −6',  n:5 },
+};
+
+var TAPAS_CORE = FR.defineGame({
+  id: 'tapas',
+
+  init: function (players, seed) {
+    var s = { order: players.map(function (p) { return p.id; }), names: {}, emojis: {},
+              totals: {}, churros: {}, scores: {}, round: 1, phase: 'drafting',
+              deck: [], hands: {}, tableau: {}, picks: {}, reveal: null, revealSeq: 0,
+              lastRound: null, banner: '', rng: seed >>> 0 };
+    players.forEach(function (p) {
+      s.names[p.id] = p.name; s.emojis[p.id] = p.emoji;
+      s.totals[p.id] = 0; s.churros[p.id] = 0; s.scores[p.id] = [];
+    });
+    return tapasStartRound(s);
+  },
+
+  phase: function (s) { return s.phase; },
+  players: function (s) { return s.order; },   // a stale or unseated id can't send anything
+
+  intents: {
+    // The choice is an index into a hand only that player can see. `options` says
+    // exactly which indices are open, for each player independently.
+    pick: {
+      phase: 'drafting',
+      // Already picked this round? Nothing is legal until the round resolves.
+      // Integer-only: `true`, 1.5 and "0.5" all satisfy a bare range check and then
+      // index nothing, so the reveal read TAPAS_TYPES[undefined].ic and took the whole
+      // table down. Never trust a number off the wire.
+      when: function (ctx) {
+        var s = ctx.state, hand = s.hands[ctx.from], i = ctx.msg.i;
+        return s.picks[ctx.from] == null && !!hand &&
+          Number.isInteger(i) && i >= 0 && i < hand.length;
+      },
+      options: function (ctx) {
+        return (ctx.state.hands[ctx.from] || []).map(function (_, i) { return { i: i }; });
+      },
+      step: function (ctx) {
+        var s = ctx.state;
+        // The pick is held as the dish, not the index: any copy of the same dish
+        // leaves the same hand behind, so two identical cards are one choice.
+        s.picks[ctx.from] = s.hands[ctx.from][ctx.msg.i];
+        if (s.order.every(function (id) { return s.picks[id] != null; })) tapasResolvePicks(s);
+        return s;
+      }
+    },
+    next: { host: true, phase: 'roundEnd',
+            step: function (ctx) { ctx.state.round++; return tapasStartRound(ctx.state); } }
+  },
+
+  publicView: function (s) {
+    return {
+      phase: s.phase, round: s.round, banner: s.banner,
+      names: s.names, emojis: s.emojis, order: s.order,
+      totals: s.totals, lastRound: s.lastRound, churros: s.churros,
+      tableau: s.tableau,
+      reveal: s.reveal, revealSeq: s.revealSeq,
+      pickedFlags: tapasMap(s.order, function (id) { return s.picks[id] != null; }),
+      handCount: s.hands[s.order[0]] ? s.hands[s.order[0]].length : 0
+    };
+  },
+
+  // Your hand and whether you've locked in — only ever to you.
+  privateView: function (s, playerId) {
+    if (s.order.indexOf(playerId) < 0) return null;
+    return { hand: s.hands[playerId] || [], picked: s.picks[playerId] != null };
+  },
+
+  terminal: function (s) {
+    if (s.phase !== 'gameOver') return null;
+    var ranked = s.order.slice().sort(function (a, b) { return s.totals[b] - s.totals[a]; });
+    return {
+      winnerId: ranked[0],
+      standings: ranked.map(function (id) {
+        return { playerId: id, score: s.totals[id], detail: '🥨 ×' + s.churros[id] };
+      })
+    };
+  }
+});
+
+function tapasMap(ids, fn) { var o = {}; ids.forEach(function (id) { o[id] = fn(id); }); return o; }
+
+function tapasBuildDeck(s) {
+  var d = [];
+  Object.keys(TAPAS_TYPES).forEach(function (k) { for (var i = 0; i < TAPAS_TYPES[k].n; i++) d.push(k); });
+  var r = FR.rng(s.rng);
+  d = r.shuffle(d);
+  s.rng = r.state();
+  return d;
+}
+
+function tapasStartRound(s) {
+  var size = TAPAS_HAND_SIZE[s.order.length] || 8;
+  if (!(s.deck.length > s.order.length * size)) s.deck = tapasBuildDeck(s);
+  s.hands = {}; s.tableau = {}; s.picks = {};
+  s.order.forEach(function (id) { s.hands[id] = s.deck.splice(0, size); s.tableau[id] = []; s.picks[id] = null; });
+  s.reveal = null;
+  s.phase = 'drafting';
+  s.banner = 'Round ' + s.round + ' — pick a plate!';
+  return s;
+}
+
+function tapasResolvePicks(s) {
+  // reveal all picks, move to tableaus
+  var took = {};
+  s.order.forEach(function (id) {
+    var card = s.picks[id];
+    s.hands[id].splice(s.hands[id].indexOf(card), 1);
+    s.tableau[id].push(card);
+    took[id] = card;
+    if (card === 'churro') s.churros[id]++;
+    s.picks[id] = null;
+  });
+  // THE REVEAL. Simultaneous drafting has no payoff unless everyone gets to see
+  // what everyone else grabbed, so publish a per-player "just took" marker,
+  // stamped with a sequence number: each device pops those chips exactly once.
+  s.reveal = took;
+  s.revealSeq += 1;
+  // rotate hands (to the next player in seat order)
+  var rotated = {};
+  s.order.forEach(function (id, i) { rotated[s.order[(i + 1) % s.order.length]] = s.hands[id]; });
+  s.hands = rotated;
+  if (s.hands[s.order[0]].length === 0) tapasEndRound(s);
+  else s.banner = '🍽️ ' + s.order.map(function (id) { return s.emojis[id] + TAPAS_TYPES[took[id]].ic; }).join('  ')
+                + ' — plates passed!';
+}
+
+function tapasScoreTableau(cards) {
+  var s = 0;
+  var count = function (k) { return cards.filter(function (c) { return c === k; }).length; };
+  s += Math.floor(count('croqueta') / 2) * 5;
+  s += Math.floor(count('skewer') / 3) * 10;
+  var gambasPts = [0,1,3,6,10,15,21,28];
+  s += gambasPts[Math.min(count('gambas'), gambasPts.length-1)];
+  // tortillas with aioli multipliers: each aioli boosts one later tortilla ×3
+  var aiolis = 0;
+  cards.forEach(function (c) {
+    if (c === 'aioli') { aiolis++; return; }
+    var v = c === 'tortilla1' ? 1 : c === 'tortilla2' ? 2 : c === 'tortilla3' ? 3 : 0;
+    if (v) { s += aiolis > 0 ? v*3 : v; if (aiolis > 0) aiolis--; }
+  });
+  return s;
+}
+
+function tapasEndRound(s) {
+  s.lastRound = {};
+  s.order.forEach(function (id) {
+    var pts = tapasScoreTableau(s.tableau[id]);
+    s.lastRound[id] = pts; s.scores[id].push(pts); s.totals[id] += pts;
+  });
+  if (s.round >= TAPAS_ROUNDS) { tapasFinishGame(s); return; }
+  s.phase = 'roundEnd';
+  s.banner = 'Round ' + s.round + ' scored';
+}
+
+function tapasFinishGame(s) {
+  // churro majority: +6 most, −6 least (ties share nothing, like the classic)
+  var counts = s.order.map(function (id) { return s.churros[id]; });
+  var most = Math.max.apply(null, counts), least = Math.min.apply(null, counts);
+  if (most > 0 && most !== least) {
+    var winners = s.order.filter(function (id) { return s.churros[id] === most; });
+    var losers  = s.order.filter(function (id) { return s.churros[id] === least; });
+    winners.forEach(function (id) { s.totals[id] += Math.floor(6 / winners.length); });
+    losers.forEach(function (id) { s.totals[id] -= Math.floor(6 / losers.length); });
+  }
+  s.phase = 'gameOver';
+}
+
 function createGame(Table, root) {
   const MY = Table.me.id;
-  const ROUNDS = 3;
-  const HAND_SIZE = { 2:10, 3:9, 4:8, 5:7 };
-
-  // Card set (counts tuned to a 58-card deck)
-  const TYPES = {
-    croqueta: { ic:'🥔', nm:'Croqueta',   sc:'pair = 5',           n:12 },
-    skewer:   { ic:'🍢', nm:'Skewer',     sc:'set of 3 = 10',      n:12 },
-    gambas:   { ic:'🍤', nm:'Gambas',     sc:'1/3/6/10/15…',       n:10 },
-    tortilla1:{ ic:'🍳', nm:'Tortilla ×1', sc:'1 pt',              n:5  },
-    tortilla2:{ ic:'🍳', nm:'Tortilla ×2', sc:'2 pts',             n:5  },
-    tortilla3:{ ic:'🍳', nm:'Tortilla ×3', sc:'3 pts',             n:4  },
-    aioli:    { ic:'🧄', nm:'Aioli',      sc:'×3 next tortilla',   n:5  },
-    churro:   { ic:'🥨', nm:'Churro',     sc:'most at end +6 / least −6', n:5 },
-  };
+  const TYPES = TAPAS_TYPES;
 
   let view = null;
   let myHand = [];
@@ -26,160 +206,11 @@ function createGame(Table, root) {
   let picked = false;
   let lastHandSig = '';   // pop animation fires only when a NEW hand arrives
   let seenReveal = 0;     // draft step whose reveal we've already popped
-  let G = null;
 
   /// Game-feel shim, so a bundle still runs on a harness that predates
   /// Table.feel (and in a plain browser).
   const feel = (ev, o) => { if (Table.feel) Table.feel(ev, o); };
   const dealIn = (nodes, step) => { if (Table.feel && Table.feel.deal) Table.feel.deal(nodes, step); };
-
-  // Seeded from the table: the deal replays exactly under `--seed`, which is what makes
-  // a fuzz failure something you can look at rather than a rumour.
-  const rng = FR.rng(Table.seed);
-  const shuffle = a => rng.shuffle(a);
-
-  // ---------- host ----------
-  function buildDeck() {
-    const d = [];
-    Object.entries(TYPES).forEach(([k,t]) => { for (let i=0;i<t.n;i++) d.push(k); });
-    return shuffle(d);
-  }
-  function initGame(players) {
-    G = { order:players.map(p=>p.id), names:{}, emojis:{}, totals:{}, churros:{},
-          round:1, phase:'drafting' };
-    players.forEach(p => { G.names[p.id]=p.name; G.emojis[p.id]=p.emoji; G.totals[p.id]=0; G.churros[p.id]=0; });
-    startRound();
-  }
-  function startRound() {
-    G.deck = G.deck && G.deck.length > G.order.length*HAND_SIZE[G.order.length] ? G.deck : buildDeck();
-    G.hands = {}; G.tableau = {}; G.picks = {};
-    const size = HAND_SIZE[G.order.length] || 8;
-    G.order.forEach(id => { G.hands[id] = G.deck.splice(0, size); G.tableau[id] = []; G.picks[id] = null; });
-    G.reveal = null;
-    G.phase = 'drafting';
-    G.banner = 'Round '+G.round+' — pick a plate!';
-  }
-
-  function everyonePicked(){ return G.order.every(id => G.picks[id] != null); }
-  function resolvePicks() {
-    // reveal all picks, move to tableaus
-    const took = {};
-    G.order.forEach(id => {
-      const idx = G.picks[id];
-      const card = G.hands[id][idx];
-      G.hands[id].splice(idx, 1);
-      G.tableau[id].push(card);
-      took[id] = card;
-      if (card === 'churro') G.churros[id]++;
-      G.picks[id] = null;
-    });
-    // THE REVEAL. Simultaneous drafting has no payoff unless everyone gets to see
-    // what everyone else grabbed, so publish a per-player "just took" marker,
-    // stamped with a sequence number: each device pops those chips exactly once.
-    G.reveal = took;
-    G.revealSeq = (G.revealSeq || 0) + 1;
-    // rotate hands (to the next player in seat order)
-    const rotated = {};
-    G.order.forEach((id, i) => { rotated[G.order[(i+1) % G.order.length]] = G.hands[id]; });
-    G.hands = rotated;
-    if (G.hands[G.order[0]].length === 0) endRound();
-    else G.banner = '🍽️ ' + G.order.map(id => G.emojis[id] + TYPES[took[id]].ic).join('  ')
-                  + ' — plates passed!';
-  }
-
-  function scoreTableau(cards) {
-    let s = 0;
-    const count = k => cards.filter(c => c === k).length;
-    s += Math.floor(count('croqueta') / 2) * 5;
-    s += Math.floor(count('skewer') / 3) * 10;
-    const gambasPts = [0,1,3,6,10,15,21,28];
-    s += gambasPts[Math.min(count('gambas'), gambasPts.length-1)];
-    // tortillas with aioli multipliers: each aioli boosts one later tortilla ×3
-    let aiolis = 0;
-    cards.forEach(c => {
-      if (c === 'aioli') { aiolis++; return; }
-      const v = c === 'tortilla1' ? 1 : c === 'tortilla2' ? 2 : c === 'tortilla3' ? 3 : 0;
-      if (v) { s += aiolis > 0 ? v*3 : v; if (aiolis > 0) aiolis--; }
-    });
-    return s;
-  }
-  function endRound() {
-    G.lastRound = {};
-    G.order.forEach(id => { G.lastRound[id] = scoreTableau(G.tableau[id]); G.totals[id] += G.lastRound[id]; });
-    if (G.round >= ROUNDS) { finishGame(); return; }
-    G.phase = 'roundEnd';
-    G.banner = 'Round '+G.round+' scored';
-  }
-  function finishGame() {
-    // churro majority: +6 most, −6 least (ties share nothing, like the classic)
-    const counts = G.order.map(id => G.churros[id]);
-    const most = Math.max(...counts), least = Math.min(...counts);
-    if (most > 0 && most !== least) {
-      const winners = G.order.filter(id => G.churros[id] === most);
-      const losers  = G.order.filter(id => G.churros[id] === least);
-      winners.forEach(id => G.totals[id] += Math.floor(6 / winners.length));
-      losers.forEach(id => G.totals[id] -= Math.floor(6 / losers.length));
-    }
-    const ranked = G.order.slice().sort((a,b)=>G.totals[b]-G.totals[a]);
-    G.phase = 'gameOver';
-    Table.endGame({
-      winnerId: ranked[0],
-      standings: ranked.map(id => ({ playerId:id, score:G.totals[id],
-        detail:'🥨 ×'+G.churros[id] })),
-    });
-  }
-
-  // The move space, declared. TAPAS drafts SIMULTANEOUSLY — everyone picks at once, so
-  // there is no "current turn" to key off, and the choice is an index into a hand only
-  // that player can see. A DOM bot could see cards but not which were still pickable;
-  // `options` says exactly which indices are open, for each player independently.
-  let table = null;
-  function buildTable() {
-    return FR.host({
-      state: G, timers: FR.timers(), hostId: MY,
-      players: G.order,   // so a stale or unseated id can't send anything
-      phase: () => G.phase,
-      publish: syncAll,
-      intents: {
-        pick: { phase: 'drafting',
-                // Already picked this round? Nothing is legal until the round resolves.
-                when: (ctx) => G.picks[ctx.from] == null && !!G.hands[ctx.from],
-                options: (ctx) => G.hands[ctx.from].map((_, i) => ({ i: i })),
-                run: (ctx) => {
-                  const i = ctx.msg.i;
-                  // Integer-only. `true`, 1.5 and "0.5" all satisfy a bare range check
-                  // and then index nothing, so resolvePicks read TYPES[undefined].ic and
-                  // took the whole table down. Never trust a number off the wire.
-                  if (!Number.isInteger(i) || i < 0 || i >= G.hands[ctx.from].length) return;
-                  G.picks[ctx.from] = i;
-                  if (everyonePicked()) resolvePicks();
-                } },
-        next: { host: true, phase: 'roundEnd',
-                run: () => { G.round++; startRound(); } }
-      }
-    });
-  }
-
-  function publicState() {
-    return {
-      phase:G.phase, round:G.round, banner:G.banner,
-      names:G.names, emojis:G.emojis, order:G.order,
-      totals:{...G.totals}, lastRound:G.lastRound||null, churros:{...G.churros},
-      tableau: JSON.parse(JSON.stringify(G.tableau)),
-      reveal: G.reveal || null, revealSeq: G.revealSeq || 0,
-      pickedFlags: Object.fromEntries(G.order.map(id => [id, G.picks[id] != null])),
-      handCount: G.hands[G.order[0]] ? G.hands[G.order[0]].length : 0,
-    };
-  }
-  function syncAll() {
-    const s = publicState();
-    Table.broadcast({ t:'state', s });
-    G.order.forEach(id => {
-      if (id === MY) takeHand(G.hands[id].slice(), G.picks[id] != null);
-      else Table.sendTo(id, { t:'hand', hand:G.hands[id], picked:G.picks[id] != null });
-    });
-    view = s; render();
-  }
 
   /* The card you have your thumb on stays chosen until your HAND changes. Everyone
    * drafts at once, so somebody else's pick lands while you are deciding — and it used
@@ -189,17 +220,17 @@ function createGame(Table, root) {
     myHand = hand; picked = isPicked;
   }
 
-  // ---------- wiring ----------
-  if (Table.isHost) {
-    Table.onStart(players => { initGame(players); table = buildTable(); syncAll(); });
-    Table.onMessage((from, msg) => { if (table) table.handle(from, msg); });
-  } else {
-    Table.onStart(() => { view=null; render(); });
-    Table.onMessage((_f, msg) => {
-      if (msg.t === 'state') { view = msg.s; render(); }
-      else if (msg.t === 'hand') { takeHand(msg.hand || [], !!msg.picked); render(); }
-    });
-  }
+  // ---------- rules: TAPAS_CORE, above — pure, so harness/explore.mjs walks every state ----------
+  // The shell runs the core: it routes intents, sends each phone its hand (privately)
+  // and the table (publicly), and ends the game when the core says it's over. Your
+  // hand always changes together with the public table (a pick flips your flag, a
+  // pass changes every plate), and the private view is sent first — so it is stored
+  // here and drawn by the public render that follows.
+  FR.mountGame(TAPAS_CORE, Table, {
+    onWaiting: () => { view = null; render(); },
+    onPrivate: p => { if (p) takeHand(p.hand || [], !!p.picked); },
+    onState: pub => { view = pub; render(); }
+  });
 
   // ---------- rendering ----------
   const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));

@@ -1,23 +1,9 @@
 function createGame(Table, root){
   const MY = Table.me.id;
-  let view = null, G = null, myTap = null, tick = null;
-  const COLORS = [
-    {k:'red',    ic:'🔴', c:'#e0564b'},
-    {k:'blue',   ic:'🔵', c:'#4a90e0'},
-    {k:'green',  ic:'🟢', c:'#43b06b'},
-    {k:'yellow', ic:'🟡', c:'#e0a52e'}
-  ];
-  // Seeded from the table: the prompt sequence replays exactly under --seed.
-  const rng = FR.rng(Table.seed);
-  const pick = a=>rng.pick(a);
-  const seats = FR.seats(Table.players.map(p=>p.id));
-  const timer = FR.timers();
-  // The prompt countdown is anchored to the host's clock (FR.clock), so a phone
-  // rebuilt mid-prompt shows the same shrinking bar as everyone else — counting
-  // from when the message arrived restarted it at the full limit.
-  const clock = FR.clock(Table.isHost ? timer : null);
+  let view = null, priv = null, myTap = null, tick = null, clock = null;
+  const COLORS = CAPTAIN_COLORS;
   const esc = s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-  const colIc = k=>{ const c=COLORS.find(x=>x.k===k); return c?c.ic:''; };
+  const colIc = captainIcon;
 
   /// Shared game-feel runtime. Optional-chained so this bundle still runs on a
   /// harness that predates Table.feel (and in a plain browser).
@@ -30,118 +16,34 @@ function createGame(Table, root){
   let seenRevealRound = 0;   // round whose result we already resolved
   let beeps = [];            // countdown thresholds (ms left) still unfired this round
 
-  // ---------- host ----------
-  function initGame(players){
-    clock.start();
-    G = {order:players.map(p=>p.id), names:{}, emojis:{},
-         phase:'ready', round:0, banner:'Get ready!', reveal:false};
-    players.forEach(p=>{G.names[p.id]=p.name; G.emojis[p.id]=p.emoji;});
-    seats.startRound();
-  }
-  const aliveIds = ()=>seats.remaining;
-  // The view still speaks in an alive map; derive it rather than keeping a second copy.
-  const aliveMap = ()=>{ const m={}; G.order.forEach(id=>{ m[id]=seats.status(id)!=='out'; }); return m; };
-  function nextRound(){
-    G.round++;
-    const col = pick(COLORS).k, real = rng() < 0.68;
-    const win = Math.max(1300, 3200 - G.round*160);
-    G.prompt = {color:col, real, win};
-    G.promptEnds = clock.deadlineIn(win/1000);
-    G.taps = {}; G.reveal = false; G.phase = 'prompt';
-    G.banner = real ? ('CAPTAIN SAYS tap ' + colIc(col)) : ('tap ' + colIc(col));
-    timer.after('round', win, resolve);
-    // Stream the clock while the order is up. A phone extrapolates from the last
-    // state it was handed, and one rebuilt from the history was last handed the
-    // order's FIRST state: its bar showed the whole window with a fraction of it
-    // left, and a sailor who trusted it tapped too late.
-    timer.every('clock', 250, syncAll);
-    syncAll();
-  }
-  // The move space. A round is a simultaneous reaction test, so there is no turn —
-  // `when` says who is still in and hasn't already tapped, and `options` lists the
-  // colours. NOT tapping is also a move here (when the Captain didn't say), and that
-  // one is expressed by the round timer rather than an intent.
-  let table = null;
-  function buildTable(){
-    return FR.host({
-      state:G, players:G.order, timers:timer, hostId:MY,
-      phase:()=>G.phase,
-      publish:syncAll,
-      intents:{
-        go:   { host:true, phase:'ready', run:()=>nextRound() },
-        tap:  { phase:'prompt',
-                when:(ctx)=> seats.isActive(ctx.from) && G.taps[ctx.from]==null,
-                options:()=> COLORS.map(c=>({color:c.k})),
-                run:(ctx)=>{
-                  if(!COLORS.some(c=>c.k===ctx.msg.color)) return;   // never trust the wire
-                  G.taps[ctx.from] = ctx.msg.color;                  // first tap only
-                  // Tell the sailor (only them) what the host has them down for. A phone
-                  // rebuilt from the history has lost its own memory of the tap; this is
-                  // how it comes back locked in on the same colour, not offering the four
-                  // again for presses the host would refuse.
-                  if(ctx.from!==MY) Table.sendTo(ctx.from, {t:'tapped', color:ctx.msg.color});
-                } }
+  // ---------- rules: CAPTAIN_CORE, below — pure, so harness/explore.mjs walks every state ----------
+  // The shell runs the core: it routes intents, arms the timers the core declares,
+  // streams the host's clock while an order is up, sends each phone its views and
+  // ends the game when the core says it's over.
+  FR.mountGame(CAPTAIN_CORE, Table, {
+    onWaiting: ()=>{ view=null; render(); },
+    onState: (s, p, ctx)=>{
+      const prev = view; view = s; clock = ctx.clock; priv = p;
+      // A clock tick moves nothing but `now`. The bar reads the clock by itself, and a
+      // redraw would swap the colour buttons out from under a thumb mid-order.
+      if(prev && ctx.isTickOnly) return;
+      if(s.phase==='prompt' && (!prev || prev.phase!=='prompt' || prev.round!==s.round)){
+        myTap = lockedTap(); startLocalTimer();
       }
-    });
-  }
-  function resolve(){
-    timer.cancel('round'); timer.cancel('clock');
-    const p = G.prompt, outs = [];
-    aliveIds().forEach(id=>{
-      const t = G.taps[id];
-      const ok = p.real ? (t===p.color) : (t==null);
-      if(!ok) outs.push(id);
-    });
-    if(outs.length && outs.length < aliveIds().length){
-      outs.forEach(id=>seats.eliminate(id));
-      G.banner = '💥 Out: ' + outs.map(id=>G.emojis[id]).join(' ');
-    } else if(outs.length){
-      G.banner = '😅 Everyone survived that one!';   // would-eliminate-all → void
-    } else {
-      G.banner = '✅ Nobody caught out!';
+      render();
+    },
+    // The host echoes each tap to the sailor who made it (privateView). A phone
+    // rebuilt from the history has lost its own memory of the tap; this is how it
+    // comes back locked in on the same colour, not offering the four again for
+    // presses the host would refuse.
+    onPrivate: (p)=>{
+      priv = p;
+      const t = lockedTap();
+      if(t && t!==myTap){ myTap = t; if(view) render(); }
     }
-    G.reveal = true; G.phase = 'reveal';
-    syncAll();
-    if(seats.settled) timer.after('finish', 1400, finish);
-    else timer.after('next', 1600, nextRound);
-  }
-  function finish(){
-    timer.cancelAll();
-    G.phase='over';
-    const r = FR.standings.byElimination(seats, {
-      detail:(id,place)=>place===1 ? 'last sailor standing' : ('out #'+(seats.all.length-place+1))
-    });
-    Table.endGame({winnerId:r.winnerId, standings:r.standings.map((row,i)=>
-      Object.assign({}, row, {score: i===0 ? 'winner' : 'out'}))});
-  }
-  function publicState(){
-    return {phase:G.phase, banner:G.banner, round:G.round, now:clock.now(),
-      prompt:G.prompt?{color:G.prompt.color, real:G.prompt.real, win:G.prompt.win, promptEnds:G.promptEnds}:null,
-      alive:aliveMap(), names:G.names, emojis:G.emojis, order:G.order,
-      taps:G.reveal?{...G.taps}:null};
-  }
-  function syncAll(){ const s=publicState(); Table.broadcast({t:'state',s}); onState(s); }
-  const sameButNow = (a,b)=> JSON.stringify({...a, now:0}) === JSON.stringify({...b, now:0});
-  function onState(s){
-    const prev = view; view = s; clock.see(s);
-    // A clock tick moves nothing but `now`. The bar reads the clock by itself, and a
-    // redraw would swap the colour buttons out from under a thumb mid-order.
-    if(prev && sameButNow(prev, s)) return;
-    if(s.phase==='prompt' && (!prev || prev.phase!=='prompt' || prev.round!==s.round)){
-      myTap = null; startLocalTimer();
-    }
-    render();
-  }
-
-  if(Table.isHost){
-    Table.onStart(p=>{ initGame(p); table = buildTable(); syncAll(); });
-    Table.onMessage((f,m)=>{ if(table) table.handle(f,m); });
-  } else {
-    Table.onStart(()=>{ view=null; render(); });
-    Table.onMessage((_f,m)=>{
-      if(m.t==='state') onState(m.s);
-      else if(m.t==='tapped'){ myTap = m.color; render(); }
-    });
+  });
+  function lockedTap(){
+    return (priv && view && view.phase==='prompt' && priv.round===view.round) ? priv.color : null;
   }
 
   function startLocalTimer(){
@@ -191,7 +93,7 @@ function createGame(Table, root){
         ? (myTap ? `<div class="wait">Locked in ${colIc(myTap)}</div>`
                  : `<div class="hint">${v.prompt.real ? 'obey! tap '+colIc(v.prompt.color) : '⚠️ trap — tap nothing'}</div>`)
         : `<div class="wait">💥 you're out — watch the rest</div>`;
-    } else if(v.phase==='reveal'){
+    } else if(v.phase==='reveal' || v.phase==='over'){   // 'over': the final reveal stays up
       const ok = (v.banner||'').indexOf('💥') < 0;
       // Show what everybody actually tapped — a reaction round is unreadable
       // without it. "Was in this round" = alive now, or alive at the last render.
@@ -238,4 +140,163 @@ function createGame(Table, root){
     };});
   }
   render();
+}
+
+/* ====================================================================== *
+ * CAPTAIN SAYS — the rules, as a pure core.
+ *
+ * Every function below takes plain data and returns plain data: no Table, no DOM,
+ * no clock of its own. Randomness is a seeded stream carried IN the state (`rng`),
+ * so a state is everything — the same state and event always give the same next
+ * state. That is what lets harness/explore.mjs visit every state a table can reach.
+ *
+ * Time is declared, not scheduled: `timers(state)` says which timers should be
+ * running; the shell arms, re-arms (when a key changes) and cancels them to match.
+ * The order's countdown is anchored to the host's clock (`useClock`, `now` in the
+ * public view, the deadline stored as `meta.now + win`), so a phone rebuilt
+ * mid-order shows the same shrinking bar as everyone else — counting from when the
+ * message arrived restarted it at the full limit. And while an order is up the
+ * host re-broadcasts every 250ms (`clockStreamMs`): a phone extrapolates from the
+ * last state it was handed, and one rebuilt from the history was last handed the
+ * order's FIRST state — its bar showed the whole window with a fraction of it left.
+ * ====================================================================== */
+var CAPTAIN_COLORS = [
+  {k:'red',    ic:'🔴', c:'#e0564b'},
+  {k:'blue',   ic:'🔵', c:'#4a90e0'},
+  {k:'green',  ic:'🟢', c:'#43b06b'},
+  {k:'yellow', ic:'🟡', c:'#e0a52e'}
+];
+function captainIcon(k) {
+  for (var i = 0; i < CAPTAIN_COLORS.length; i++) if (CAPTAIN_COLORS[i].k === k) return CAPTAIN_COLORS[i].ic;
+  return '';
+}
+/** Every round comes faster than the last, down to a floor a thumb can still make. */
+function captainWindow(round) { return Math.max(1300, 3200 - round * 160); }
+
+var CAPTAIN_CORE = FR.defineGame({
+  id: 'captain',
+  useClock: true,
+
+  init: function (players, seed) {
+    var names = {}, emojis = {};
+    players.forEach(function (p) { names[p.id] = p.name; emojis[p.id] = p.emoji; });
+    var ids = players.map(function (p) { return p.id; });
+    return {
+      phase: 'ready', order: ids, names: names, emojis: emojis,
+      seats: FR.pure.seats.startRound(FR.pure.seats.init(ids)),
+      round: 0, banner: 'Get ready!',
+      prompt: null, promptEnds: 0,
+      crew: [],          // who was still in when this round's order went up
+      taps: {},          // id -> first colour tapped this round, in seat order
+      rng: seed >>> 0
+    };
+  },
+
+  phase: function (s) { return s.phase; },
+  seats: function (s) { return s.seats; },
+
+  intents: {
+    go: { host: true, phase: 'ready', step: function (ctx) { return nextRound(ctx.state, ctx.now); } },
+    // A round is a simultaneous reaction test, so there is no turn — `when` says who
+    // is still in and hasn't already tapped, and `options` lists the colours. NOT
+    // tapping is also a move here (when the Captain didn't say), and that one is
+    // expressed by the round timer rather than an intent.
+    tap: {
+      phase: 'prompt',
+      when: function (ctx) {
+        var s = ctx.state;
+        return FR.pure.seats.isActive(s.seats, ctx.from) && s.taps[ctx.from] == null   // first tap only
+          && CAPTAIN_COLORS.some(function (c) { return c.k === ctx.msg.color; });      // never trust the wire
+      },
+      options: function () { return CAPTAIN_COLORS.map(function (c) { return { color: c.k }; }); },
+      step: function (ctx) {
+        var s = ctx.state, taps = {};
+        s.taps[ctx.from] = ctx.msg.color;
+        // Seat order, so the same taps are the same state whoever pressed first.
+        s.order.forEach(function (id) { if (s.taps[id] != null) taps[id] = s.taps[id]; });
+        s.taps = taps;
+      }
+    }
+  },
+
+  timers: function (s) {
+    if (s.phase === 'prompt') return { round: { key: s.round, delayMs: s.prompt.win } };
+    if (s.phase === 'reveal') return FR.pure.seats.settled(s.seats) ? { finish: 1400 } : { next: 1600 };
+    return {};
+  },
+  // Re-broadcast the host's clock while an order is up (see the header).
+  clockStreamMs: function (s) { return s.phase === 'prompt' ? 250 : 0; },
+
+  onTimer: function (ctx) {
+    var s = ctx.state;
+    if (ctx.name === 'round') return resolveRound(s);
+    if (ctx.name === 'next') return nextRound(s, ctx.now);
+    if (ctx.name === 'finish') { s.phase = 'over'; return s; }
+    return s;
+  },
+
+  publicView: function (s, meta) {
+    var alive = {};
+    s.order.forEach(function (id) { alive[id] = FR.pure.seats.status(s.seats, id) !== 'out'; });
+    var shown = s.phase === 'reveal' || s.phase === 'over';
+    return {
+      phase: s.phase, banner: s.banner, round: s.round, now: meta.now,
+      prompt: s.prompt ? { color: s.prompt.color, real: s.prompt.real, win: s.prompt.win, promptEnds: s.promptEnds } : null,
+      alive: alive, names: s.names, emojis: s.emojis, order: s.order,
+      taps: shown ? Object.assign({}, s.taps) : null
+    };
+  },
+
+  // Tell the sailor (only them) what the host has them down for this order.
+  privateView: function (s, playerId) {
+    if (s.phase !== 'prompt' || s.taps[playerId] == null) return null;
+    return { round: s.round, color: s.taps[playerId] };
+  },
+
+  terminal: function (s) {
+    if (s.phase !== 'over') return null;
+    var all = s.seats.order.length;
+    var r = FR.standings.byElimination(s.seats, {
+      detail: function (id, place) { return place === 1 ? 'last sailor standing' : ('out #' + (all - place + 1)); }
+    });
+    return { winnerId: r.winnerId, standings: r.standings.map(function (row, i) {
+      return Object.assign({}, row, { score: i === 0 ? 'winner' : 'out' });
+    }) };
+  }
+});
+
+/** Put the next order up: a colour, and whether the Captain really said it. */
+function nextRound(s, now) {
+  var rng = FR.rng(s.rng);
+  s.round += 1;
+  var col = rng.pick(CAPTAIN_COLORS).k, real = rng() < 0.68;
+  s.rng = rng.state();
+  var win = captainWindow(s.round);
+  s.prompt = { color: col, real: real, win: win };
+  s.promptEnds = now + win;
+  s.crew = FR.pure.seats.remaining(s.seats);
+  s.taps = {};
+  s.phase = 'prompt';
+  s.banner = real ? ('CAPTAIN SAYS tap ' + captainIcon(col)) : ('tap ' + captainIcon(col));
+  return s;
+}
+
+/** Time's up: everyone who disobeyed is out — unless that would be everyone. */
+function resolveRound(s) {
+  var p = s.prompt, outs = [];
+  s.crew.forEach(function (id) {
+    var t = s.taps[id];
+    var ok = p.real ? (t === p.color) : (t == null);
+    if (!ok) outs.push(id);
+  });
+  if (outs.length && outs.length < s.crew.length) {
+    outs.forEach(function (id) { s.seats = FR.pure.seats.eliminate(s.seats, id); });
+    s.banner = '💥 Out: ' + outs.map(function (id) { return s.emojis[id]; }).join(' ');
+  } else if (outs.length) {
+    s.banner = '😅 Everyone survived that one!';   // would-eliminate-all → void
+  } else {
+    s.banner = '✅ Nobody caught out!';
+  }
+  s.phase = 'reveal';
+  return s;
 }

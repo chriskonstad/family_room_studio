@@ -52,15 +52,16 @@ export default function fishbowlInvariants({ table, players, done, result }) {
   }
   // PRIVACY, checked on the wire rather than trusted.
   //
-  // The phrase being acted out is the one secret in this game: it goes to the
-  // giver's phone with `sendTo` and nowhere else. The shared screen is fed the
+  // The phrase being acted out is the one secret in this game: it is the giver's
+  // private view (`{t:'private', p:{phrase}}`, sent with `sendTo`) and nowhere else. The shared screen is fed the
   // broadcast stream, so the ONE way a phrase could reach a TV is the host
   // putting it in a broadcast — which is exactly what this looks for. It is
   // checked here rather than in the screen harness because it is true whether or
   // not anybody has a screen: a broadcast phrase is visible on every phone too.
   const priv = table._fbPrivate || (table._fbPrivate = { phrases: new Set(), seen: 0 });
   for (const e of table.wire('sendTo')) {
-    if (e.payload && typeof e.payload.phrase === 'string') priv.phrases.add(e.payload.phrase);
+    const p = e.payload && e.payload.t === 'private' && e.payload.p;
+    if (p && typeof p.phrase === 'string') priv.phrases.add(p.phrase);
   }
   // The phrase set must also come from what players typed. Learning it only
   // from sendTo would miss the worst distribution bug of all: the host never
@@ -77,6 +78,29 @@ export default function fishbowlInvariants({ table, players, done, result }) {
       if (phrase.length > 2 && text.includes(phrase)) {
         return `the phrase "${phrase}" was broadcast to the whole table`;
       }
+    }
+  }
+
+  // ...and only ever to the player giving the clues. The shell sends a changed private
+  // view BEFORE the public state it belongs to — or, when the public view didn't change
+  // (a skip deals the giver a new card and nothing else), with no broadcast at all. So a
+  // phrase must belong to the turn already on the table, or the one announced next.
+  const to = table._fbTo || (table._fbTo = { i: 0, pending: [], last: null });
+  const giving = (s, who) => s && s.phase === 'turn' && s.giver === who;
+  const wire = table.wire();
+  for (; to.i < wire.length; to.i++) {
+    const e = wire[to.i];
+    if (e.kind === 'sendTo' && e.payload && e.payload.t === 'private' && e.payload.p && e.payload.p.phrase != null) {
+      if (!giving(to.last, e.to)) to.pending.push(e.to);
+    } else if (e.kind === 'broadcast' && e.payload && e.payload.t === 'state' && e.payload.s) {
+      const s = e.payload.s;
+      for (const who of to.pending) {
+        if (!giving(s, who)) {
+          return `the phrase was sent to ${who}, but ${s.phase === 'turn' ? s.giver + ' is giving' : 'no turn is running'}`;
+        }
+      }
+      to.pending = [];
+      to.last = s;
     }
   }
 

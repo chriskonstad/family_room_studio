@@ -1,264 +1,21 @@
 /* STREAK — game bundle. The SAME file runs on every device.
-   Host instance is authoritative; clients render state and send intents.
+   The rules are STREAK_CORE (below, outside createGame): a pure function of plain-data
+   state, run by FR.mountGame on the host and walked state by state by
+   harness/explore.mjs. createGame is only the phone: it draws the public state.
    Bootstrapped by index.html: createGame(window.Table, rootElement).      */
 
 function createGame(Table, root) {
   const MY = Table.me.id;
   let view = null;   // latest public state (rendered on every device)
-  let G = null;      // authoritative state (host only)
 
-  // ---- deck ----
-  function buildDeck() {
-    const d = [{ k:'num', v:0 }];
-    for (let v=1; v<=12; v++) for (let i=0;i<v;i++) d.push({ k:'num', v });
-    [2,4,6,8,10].forEach(v => d.push({ k:'mod', mod:'plus', v }));
-    d.push({ k:'mod', mod:'x2' });
-    for (let i=0;i<3;i++){ d.push({k:'act',act:'freeze'}); d.push({k:'act',act:'triple'}); d.push({k:'act',act:'save'}); }
-    return d; // 94 cards
-  }
-  // Seeded from the table: `--seed N` in the headless harness replays this exact game,
-  // which is what makes a fuzz failure something you can look at rather than a rumour.
-  const rng = FR.rng(Table.seed);
-  const shuffle = a => rng.shuffle(a);
-  // Named timers, so a finished game (or a new round) can kill them all at once —
-  // raw setTimeouts here once outlived the round that armed them.
-  const timer = FR.timers();
-
-  // ---- setup (host only) ----
-  function initGame(players) {
-    G = { phase:'playing', round:1, dealer:0, order:players.map(p=>p.id),
-          names:{}, emojis:{}, totals:{}, lines:{}, status:{},
-          deck:[], discard:[], turn:0, pending:null, work:[], roundOver:false,
-          banner:'', winner:null, lastRound:{} };
-    players.forEach(p => { G.names[p.id]=p.name; G.emojis[p.id]=p.emoji; G.totals[p.id]=0; });
-    startRound();
-  }
-  function startRound() {
-    G.deck = shuffle(buildDeck()); G.discard = [];
-    G.order.forEach(id => { G.lines[id] = { nums:[], mods:[], hasSave:false }; G.status[id]='active'; });
-    G.pending = null; G.work = []; G.roundOver = false; G.winner = null;
-    timer.cancel('work'); timer.cancel('endRound');   // no stale forced flips across rounds
-    G.ending = false;
-    G.turn = nextActiveFrom(G.dealer % G.order.length, true);
-    G.phase = 'playing';
-    G.banner = 'Round ' + G.round + ' — ' + G.names[curId()] + ' starts';
-  }
-  const activeIds = () => G.order.filter(id => G.status[id]==='active');
-  function nextActiveFrom(idx, inclusive) {
-    const n = G.order.length;
-    for (let s = inclusive?0:1; s<=n; s++){ const i=(idx+s)%n; if (G.status[G.order[i]]==='active') return i; }
-    return -1;
-  }
-  const curId = () => (G.turn>=0 ? G.order[G.turn] : null);
-
-  function draw() {
-    if (!G.deck.length) { G.deck = shuffle(G.discard.length ? G.discard : buildDeck()); G.discard = []; }
-    return G.deck.pop();
-  }
-
-  // ---- card resolution ----
-  function doFlip(pid) {
-    const card = draw(), line = G.lines[pid], busted = G.status[pid]==='busted';
-    if (card.k === 'num') {
-      if (busted) { G.discard.push(card); return; }
-      if (line.nums.includes(card.v)) {
-        if (line.hasSave) { line.hasSave=false; G.discard.push(card); G.banner = '🛟 '+G.names[pid]+' drew a second '+card.v+' — saved by their Second Chance!'; }
-        else { G.status[pid]='busted'; line.bust = card.v; G.banner = '💥 '+G.names[pid]+' drew a second '+card.v+' — BUST!'; }
-      } else {
-        line.nums.push(card.v); G.banner = G.names[pid]+' flipped '+card.v;
-        if (line.nums.length === 7) { G.banner = '🔥 '+G.names[pid]+' hit a FULL STREAK! +15'; G.roundOver = true; }
-      }
-    } else if (card.k === 'mod') {
-      if (busted) { G.discard.push(card); return; }
-      line.mods.push(card); G.banner = G.names[pid]+' got '+(card.mod==='x2'?'×2':'+'+card.v);
-    } else { // action — resolve immediately, drawer chooses target
-      const elig = eligible(card.act);
-      if (elig.length === 0) { G.discard.push(card); G.banner = 'No valid target — '+label(card.act)+' discarded'; }
-      else if (elig.length === 1) { applyAction(card.act, elig[0], pid); }
-      else { G.pending = { chooserId:pid, action:card.act, eligible:elig }; G.banner = G.names[pid]+' drew '+label(card.act)+' — choosing a target…'; }
-    }
-  }
-  function eligible(act) {
-    const ids = activeIds();
-    return act === 'save' ? ids.filter(id => !G.lines[id].hasSave) : ids; // freeze/triple: any active incl. self
-  }
-  function applyAction(act, target, chooser) {
-    if (act === 'freeze') { G.status[target]='frozen'; G.banner = '🧊 '+G.names[chooser]+' froze '+G.names[target]+' — their points are locked in'; }
-    else if (act === 'save') { G.lines[target].hasSave=true; G.banner = G.names[chooser]+' gave '+G.names[target]+' a Second Chance'; }
-    else { G.banner = G.names[chooser]+' makes '+G.names[target]+' flip three!';   // triple
-           G.work.unshift({t:'flip',pid:target},{t:'flip',pid:target},{t:'flip',pid:target}); }
-  }
-  /// Beat between forced flips. Flip 3 resolving instantly threw away the best
-  /// moment in the game — watching the second card land is the whole tension.
-  const FORCED_FLIP_DELAY = 800;
-
-  function pump() {                                  // one forced task per beat
-    if (G.work.length && !G.pending && !G.roundOver) {
-      const task = G.work.shift();
-      if (task.t === 'flip') doFlip(task.pid);
-    }
-  }
-
-  // ---- intents from players (host only) ----
-  //
-  // The guards below used to be hand-written at the top of this function, including the
-  // one that Flip 3 taught us: while forced flips are landing it is NOT the player's
-  // move, and accepting a tap there consumed a queued flip early (Flip 3 resolving as 2)
-  // or appended a spare one (resolving as 4). FR.host owns all of them now, so the check
-  // cannot be dropped by a later edit — and `options` publishes the move space, which is
-  // how this game gets fuzzed with no screen.
-  let table = null;
-  // FR needs to know whose turn it is and who is seated; STREAK already tracks both, so
-  // this is a view over its state rather than a second copy that could disagree.
-  const seatsView = {
-    get current() { return curId(); },
-    get all()     { return G ? G.order : []; }
-  };
-  function buildTable() {
-    return FR.host({
-      state: G, seats: seatsView, timers: timer, hostId: MY,
-      phase: () => G.phase,
-      publish: publish,
-      intents: {
-        next:  { host: true, phase: 'roundEnd', run: () => {
-                   G.round++; G.dealer=(G.dealer+1)%G.order.length; G.lastRound={}; startRound();
-                 } },
-        // A drawn action card asks its owner to pick a victim. Declaring the eligible
-        // list is what lets a bot answer it — this used to be invisible outside the DOM.
-        target:{ phase: 'playing',
-                 when: (ctx) => !!G.pending && ctx.from === G.pending.chooserId,
-                 options: () => G.pending ? G.pending.eligible.map(id => ({ id: id })) : [],
-                 run: (ctx) => {
-                   if (!G.pending.eligible.includes(ctx.msg.id)) return;
-                   const act = G.pending.action; G.pending = null;
-                   applyAction(act, ctx.msg.id, ctx.from); resolveWork();
-                 } },
-        flip:  { phase: 'playing', turn: true,
-                 when: () => !G.pending,
-                 run: (ctx) => { G.work.push({t:'flip',pid:ctx.from}); resolveWork(); } },
-        bank:  { phase: 'playing', turn: true,
-                 when: (ctx) => !G.pending && canBank(ctx.from),
-                 run: (ctx) => {
-                   G.status[ctx.from]='stayed';
-                   G.banner = G.names[ctx.from]+' banked';
-                   endTurnOrRound();
-                 } }
-      }
-    });
-  }
-
-  function resolveWork() {
-    // Publishes are normally driven by incoming intents (see Table.onMessage), but
-    // a forced-flip sequence advances on a TIMER with no intent behind it. Every
-    // exit below therefore publishes: without it the last card of a Flip 3 was
-    // never broadcast, so every device sat on a stale board still showing
-    // "Flipping…" until the next tap — which then both advanced the game and
-    // revealed the missing card, looking like a lost or doubled flip.
-    pump();
-    if (G.roundOver) { endRound(); publish(); return; }
-    if (G.pending) { publish(); return; }          // waiting on a target choice
-    if (G.work.length) {
-      // More forced flips queued: show this one, land the next after a beat.
-      publish();
-      timer.after('work', FORCED_FLIP_DELAY, resolveWork);
-      return;
-    }
-    endTurnOrRound();
-    publish();
-  }
-  function endTurnOrRound() {
-    if (activeIds().length === 0) { endRound(); return; }
-    G.turn = nextActiveFrom(G.turn, false);
-    if (G.turn === -1) endRound();
-  }
-  const canBank = pid => (G.lines[pid].nums.length + G.lines[pid].mods.length) > 0;
-
-  /// Hold on the board before the round-end sheet so everyone can SEE what ended
-  /// the round — the bust, the freeze, the full streak. Cutting straight to the
-  /// scores threw that moment away.
-  const ROUND_END_DELAY = 1700;
-
-  function endRound() {
-    if (G.ending) return;                       // already counting down
-    G.ending = true;
-    G.work = [];
-    timer.cancel('work');
-    publish();                                  // the triggering banner, held
-    timer.after('endRound', ROUND_END_DELAY, finalizeRound);
-  }
-
-  function finalizeRound() {
-    // Reached only from the one 'endRound' timer, which endRound() arms once (G.ending).
-    G.ending = false;
-    G.pending = null; G.work = []; G.lastRound = {};
-    G.order.forEach(id => {
-      if (G.status[id] === 'busted') { G.lastRound[id] = 0; return; }
-      G.lastRound[id] = scoreLine(id);
-      G.totals[id] += G.lastRound[id];
-    });
-    const ranked = G.order.slice().sort((a,b) => G.totals[b]-G.totals[a]);
-    const leader = ranked[0];
-    if (G.totals[leader] >= 200) {
-      G.phase='gameOver'; G.winner=leader; G.banner = '🏆 '+G.names[leader]+' wins with '+G.totals[leader]+'!';
-      timer.cancelAll();   // nothing may tick under the results screen
-      // Hand the terminal result to the shell for a native results screen + "Play Again".
-      Table.endGame({
-        winnerId: leader,
-        standings: ranked.map(id => ({
-          playerId: id,
-          score: G.totals[id],
-          detail: (G.lastRound && G.lastRound[id] != null) ? ('+'+G.lastRound[id]+' final round') : ''
-        }))
-      });
-    } else { G.phase='roundEnd'; G.banner = 'Round '+G.round+' complete'; }
-    publish();
-  }
-  function scoreLine(id) {
-    const l = G.lines[id];
-    let s = l.nums.reduce((a,b)=>a+b,0);
-    if (l.mods.some(m=>m.mod==='x2')) s *= 2;
-    s += l.mods.filter(m=>m.mod==='plus').reduce((a,m)=>a+m.v,0);
-    if (l.nums.length === 7) s += 15;
-    return s;
-  }
-  const liveScore = id => G.status[id]==='busted' ? 0 : scoreLine(id);
-
-  function publicState() {
-    return {
-      phase:G.phase, round:G.round, banner:G.banner, winner:G.winner,
-      resolving: G.work.length > 0,          // forced flips still landing
-      ending: !!G.ending,                    // round over, holding on the moment
-      deckLeft: G.deck.length, discardLeft: G.discard.length,
-      turn: G.phase==='playing' ? curId() : null,
-      pending: G.pending ? { chooserId:G.pending.chooserId, action:G.pending.action, eligible:G.pending.eligible.slice() } : null,
-      players: G.order.map(id => ({
-        id, name:G.names[id], emoji:G.emojis[id], total:G.totals[id], status:G.status[id],
-        nums:G.lines[id].nums.slice(), mods:G.lines[id].mods.slice(), hasSave:G.lines[id].hasSave,
-        bust:(G.lines[id].bust != null) ? G.lines[id].bust : null,
-        unique:G.lines[id].nums.length, roundPts:liveScore(id),
-        lastRound:(G.lastRound && G.lastRound[id]!=null) ? G.lastRound[id] : null
-      }))
-    };
-  }
-
-  // ---- role wiring (same bundle, branch on isHost) ----
-  if (Table.isHost) {
-    Table.onStart(players => { initGame(players); table = buildTable(); publish(); });
-    Table.onMessage((from, msg) => { if (table) table.handle(from, msg); });
-  } else {
-    Table.onStart(() => { view = { phase:'connecting' }; render(); });
-    Table.onMessage((_from, msg) => { if (msg.t === 'state') { view = msg.s; render(); } });
-  }
-  function publish() {
-    // Input is frozen exactly while forced flips are landing or the round-end hold is up.
-    // DERIVED from state, in one place: setting it imperatively at each exit meant missing
-    // one — the table stayed frozen after the hold and nobody could start the next round.
-    // A pending target choice is the ONE thing that must get through: the forced-flip
-    // sequence is parked waiting for it, so freezing it deadlocks the round. This mirrors
-    // the original guard's position — it sat after the pending branch, not before it.
-    if (table) table.freeze(!G.pending && (G.work.length > 0 || !!G.ending));
-    const s = publicState(); Table.broadcast({ t:'state', s }); view = s; render();
-  }
+  // ---------- rules: STREAK_CORE, below — pure, so harness/explore.mjs walks every state ----------
+  // The shell runs the core: it routes intents, arms the timers the core declares (the
+  // Flip 3 beat, the round-end hold), broadcasts the public state and ends the game
+  // when the core says it's over. Everything in STREAK is face up: no private view.
+  FR.mountGame(STREAK_CORE, Table, {
+    onWaiting: () => { view = { phase: 'connecting' }; render(); },
+    onState: (pub) => { view = pub; render(); }
+  });
 
   // ---- rendering (every device renders the same public state) ----
   const label = a => a==='freeze' ? 'Freeze' : a==='triple' ? 'Flip Three' : 'Second Chance';
@@ -431,5 +188,266 @@ function createGame(Table, root) {
     });
   }
 
+
   render();
+}
+
+/* ====================================================================== *
+ * STREAK — the rules, as a pure core.
+ *
+ * Every function below takes plain data and returns plain data: no Table, no DOM,
+ * no clock. The shuffle is a seeded stream carried IN the state (`rng`), so a state
+ * is everything — the same state and event always give the same next state. That
+ * is what lets harness/explore.mjs visit every state a table can reach.
+ *
+ * Flip 3 is the reason cores can declare `frozen`: three forced flips that land one
+ * at a time, a beat apart, with nobody able to tap in between (a tap there once
+ * consumed a queued flip early — Flip 3 resolving as 2 — or appended a spare one,
+ * resolving as 4). Here it is plain data: the queued flips are `work` (one entry, the
+ * player who must flip, per card still to land), the table is `frozen` while any are
+ * queued, and a declared `work` timer lands the next one every 800ms. The one thing
+ * that gets through the freeze is a pending target choice: the sequence is parked
+ * waiting for it, so freezing it would deadlock the round.
+ * ====================================================================== */
+var STREAK_GOAL = 200;
+/// Beat between forced flips. Flip 3 resolving instantly threw away the best
+/// moment in the game — watching the second card land is the whole tension.
+var STREAK_FORCED_FLIP_DELAY = 800;
+/// Hold on the board before the round-end sheet so everyone can SEE what ended
+/// the round — the bust, the freeze, the full streak.
+var STREAK_ROUND_END_DELAY = 1700;
+
+/** The 94-card deck: one 0, v copies of each 1–12, five +N, one ×2, three of each action.
+ *  Cards are compact codes in the state (it is copied and compared at every step):
+ *  a number is itself, a modifier is '+4' or 'x2', an action is its name. */
+function streakBuildDeck() {
+  var d = [0];
+  for (var v = 1; v <= 12; v++) for (var i = 0; i < v; i++) d.push(v);
+  [2, 4, 6, 8, 10].forEach(function (n) { d.push('+' + n); });
+  d.push('x2');
+  for (var j = 0; j < 3; j++) { d.push('freeze'); d.push('triple'); d.push('save'); }
+  return d;
+}
+/** A card code as the card it is: { k:'num', v } · { k:'mod', mod:'plus'|'x2', v? } · { k:'act', act }. */
+function streakCard(c) {
+  if (typeof c === 'number') return { k: 'num', v: c };
+  if (c === 'x2') return { k: 'mod', mod: 'x2' };
+  if (c.charAt(0) === '+') return { k: 'mod', mod: 'plus', v: Number(c.slice(1)) };
+  return { k: 'act', act: c };
+}
+function streakLabel(a) { return a === 'freeze' ? 'Freeze' : a === 'triple' ? 'Flip Three' : 'Second Chance'; }
+
+var STREAK_CORE = FR.defineGame({
+  id: 'streak',
+
+  init: function (players, seed) {
+    var ids = players.map(function (p) { return p.id; });
+    var s = {
+      phase: 'playing', round: 1, order: ids, names: {}, emojis: {}, totals: {},
+      seats: FR.pure.seats.init(ids), lines: {}, deck: null,
+      pending: null, work: [], roundOver: false, ending: false,
+      banner: '', winner: null, lastRound: {}, rng: seed >>> 0
+    };
+    players.forEach(function (p) { s.names[p.id] = p.name; s.emojis[p.id] = p.emoji; s.totals[p.id] = 0; });
+    return streakStartRound(s, false);
+  },
+
+  phase: function (s) { return s.phase; },
+  seats: function (s) { return s.seats; },
+
+  // Input is frozen exactly while forced flips are landing or the round-end hold is up —
+  // except a pending target choice, which the parked sequence is waiting on.
+  frozen: function (s) { return !s.pending && (s.work.length > 0 || s.ending); },
+
+  intents: {
+    next: { host: true, phase: 'roundEnd', step: function (ctx) {
+      var s = ctx.state;
+      s.round++; s.lastRound = {};
+      return streakStartRound(s, true);
+    } },
+    // A drawn action card asks its owner to pick a victim.
+    target: {
+      phase: 'playing',
+      when: function (ctx) {
+        var p = ctx.state.pending;
+        return !!p && ctx.from === p.chooserId && p.eligible.indexOf(ctx.msg.id) !== -1;
+      },
+      options: function (ctx) {
+        return ctx.state.pending ? ctx.state.pending.eligible.map(function (id) { return { id: id }; }) : [];
+      },
+      step: function (ctx) {
+        var s = ctx.state, act = s.pending.action;
+        s.pending = null;
+        streakApplyAction(s, act, ctx.msg.id, ctx.from);
+        return streakResolveWork(s);
+      }
+    },
+    flip: { phase: 'playing', turn: true,
+      when: function (ctx) { return !ctx.state.pending; },
+      step: function (ctx) { ctx.state.work.push(ctx.from); return streakResolveWork(ctx.state); } },
+    bank: { phase: 'playing', turn: true,
+      when: function (ctx) { return !ctx.state.pending && streakCanBank(ctx.state, ctx.from); },
+      step: function (ctx) {
+        var s = ctx.state;
+        s.seats = FR.pure.seats.setStatus(s.seats, ctx.from, 'stayed');
+        s.banner = s.names[ctx.from] + ' banked';
+        return streakEndTurnOrRound(s);
+      } }
+  },
+
+  // Keyed on how many forced flips are still queued, so each one lands its own beat
+  // later; undeclared while a target choice parks the sequence.
+  timers: function (s) {
+    if (s.ending) return { endRound: STREAK_ROUND_END_DELAY };
+    if (s.phase === 'playing' && s.work.length && !s.pending && !s.roundOver) {
+      return { work: { key: s.work.length, delayMs: STREAK_FORCED_FLIP_DELAY } };
+    }
+    return {};
+  },
+
+  onTimer: function (ctx) {
+    if (ctx.name === 'work') return streakResolveWork(ctx.state);
+    if (ctx.name === 'endRound') return streakFinalizeRound(ctx.state);
+    return ctx.state;
+  },
+
+  publicView: function (s) {
+    var idx = s.seats.idx;
+    return {
+      phase: s.phase, round: s.round, banner: s.banner, winner: s.winner,
+      resolving: s.work.length > 0,          // forced flips still landing
+      ending: !!s.ending,                    // round over, holding on the moment
+      deckLeft: FR.pure.deck.left(s.deck), discardLeft: FR.pure.deck.discarded(s.deck),
+      turn: s.phase === 'playing' && idx >= 0 ? s.order[idx] : null,
+      pending: s.pending ? { chooserId: s.pending.chooserId, action: s.pending.action, eligible: s.pending.eligible.slice() } : null,
+      players: s.order.map(function (id) {
+        var l = s.lines[id], st = s.seats.status[id];
+        return {
+          id: id, name: s.names[id], emoji: s.emojis[id], total: s.totals[id], status: st,
+          nums: l.nums.slice(), mods: l.mods.slice(), hasSave: l.hasSave,
+          bust: l.bust != null ? l.bust : null,
+          unique: l.nums.length, roundPts: st === 'busted' ? 0 : streakScoreLine(l),
+          lastRound: s.lastRound[id] != null ? s.lastRound[id] : null
+        };
+      })
+    };
+  },
+
+  terminal: function (s) {
+    if (s.phase !== 'gameOver') return null;
+    return {
+      winnerId: s.winner,
+      standings: streakRanked(s).map(function (id) {
+        return { playerId: id, score: s.totals[id],
+                 detail: s.lastRound[id] != null ? ('+' + s.lastRound[id] + ' final round') : '' };
+      })
+    };
+  }
+});
+
+function streakStartRound(s, rotateDealer) {
+  var r = FR.rng(s.rng);
+  s.deck = FR.pure.deck.init(streakBuildDeck(), r);
+  s.rng = r.state();
+  s.order.forEach(function (id) { s.lines[id] = { nums: [], mods: [], hasSave: false, bust: null }; });
+  s.seats = FR.pure.seats.startRound(s.seats, rotateDealer);
+  s.pending = null; s.work = []; s.roundOver = false; s.ending = false; s.winner = null;
+  s.phase = 'playing';
+  s.banner = 'Round ' + s.round + ' — ' + s.names[s.order[s.seats.idx]] + ' starts';
+  return s;
+}
+
+function streakActive(s) { return FR.pure.seats.active(s.seats); }
+function streakCanBank(s, pid) { return (s.lines[pid].nums.length + s.lines[pid].mods.length) > 0; }
+
+/** Draw one card; an empty deck reshuffles the discards (or, with none, a fresh deck). */
+function streakDraw(s) {
+  var r = FR.rng(s.rng);
+  if (!FR.pure.deck.left(s.deck) && !FR.pure.deck.discarded(s.deck)) s.deck = FR.pure.deck.init(streakBuildDeck(), r);
+  var d = FR.pure.deck.draw(s.deck, r);
+  s.deck = d.deck;
+  s.rng = r.state();
+  return d.card;
+}
+function streakDiscard(s, code) { s.deck = FR.pure.deck.discard(s.deck, code); }
+
+function streakFlip(s, pid) {
+  var code = streakDraw(s), card = streakCard(code), line = s.lines[pid];
+  var busted = FR.pure.seats.status(s.seats, pid) === 'busted';
+  if (card.k === 'num') {
+    if (busted) { streakDiscard(s, code); return; }
+    if (line.nums.indexOf(card.v) !== -1) {
+      if (line.hasSave) { line.hasSave = false; streakDiscard(s, code); s.banner = '🛟 ' + s.names[pid] + ' drew a second ' + card.v + ' — saved by their Second Chance!'; }
+      else { s.seats = FR.pure.seats.setStatus(s.seats, pid, 'busted'); line.bust = card.v; s.banner = '💥 ' + s.names[pid] + ' drew a second ' + card.v + ' — BUST!'; }
+    } else {
+      line.nums.push(card.v); s.banner = s.names[pid] + ' flipped ' + card.v;
+      if (line.nums.length === 7) { s.banner = '🔥 ' + s.names[pid] + ' hit a FULL STREAK! +15'; s.roundOver = true; }
+    }
+  } else if (card.k === 'mod') {
+    if (busted) { streakDiscard(s, code); return; }
+    line.mods.push(card); s.banner = s.names[pid] + ' got ' + (card.mod === 'x2' ? '×2' : '+' + card.v);
+  } else { // action — resolve immediately, drawer chooses target
+    var elig = streakEligible(s, card.act);
+    if (elig.length === 0) { streakDiscard(s, code); s.banner = 'No valid target — ' + streakLabel(card.act) + ' discarded'; }
+    else if (elig.length === 1) { streakApplyAction(s, card.act, elig[0], pid); }
+    else { s.pending = { chooserId: pid, action: card.act, eligible: elig }; s.banner = s.names[pid] + ' drew ' + streakLabel(card.act) + ' — choosing a target…'; }
+  }
+}
+function streakEligible(s, act) {
+  var ids = streakActive(s);
+  return act === 'save' ? ids.filter(function (id) { return !s.lines[id].hasSave; }) : ids; // freeze/triple: any active incl. self
+}
+function streakApplyAction(s, act, target, chooser) {
+  if (act === 'freeze') { s.seats = FR.pure.seats.setStatus(s.seats, target, 'frozen'); s.banner = '🧊 ' + s.names[chooser] + ' froze ' + s.names[target] + ' — their points are locked in'; }
+  else if (act === 'save') { s.lines[target].hasSave = true; s.banner = s.names[chooser] + ' gave ' + s.names[target] + ' a Second Chance'; }
+  else { s.banner = s.names[chooser] + ' makes ' + s.names[target] + ' flip three!';   // triple
+         s.work.unshift(target, target, target); }
+}
+
+/** Land the next queued flip (if nothing is in the way), then settle what follows. */
+function streakResolveWork(s) {
+  if (s.work.length && !s.pending && !s.roundOver) streakFlip(s, s.work.shift());
+  if (s.roundOver) return streakEndRound(s);
+  if (s.pending) return s;                       // waiting on a target choice
+  if (s.work.length) return s;                   // more forced flips: the `work` timer lands the next
+  return streakEndTurnOrRound(s);
+}
+function streakEndTurnOrRound(s) {
+  if (streakActive(s).length === 0) return streakEndRound(s);
+  s.seats = FR.pure.seats.next(s.seats);
+  if (s.seats.idx === -1) return streakEndRound(s);
+  return s;
+}
+function streakEndRound(s) {
+  if (s.ending) return s;                        // already holding
+  s.ending = true;
+  s.work = [];
+  return s;
+}
+
+function streakScoreLine(l) {
+  var sc = l.nums.reduce(function (a, b) { return a + b; }, 0);
+  if (l.mods.some(function (m) { return m.mod === 'x2'; })) sc *= 2;
+  sc += l.mods.filter(function (m) { return m.mod === 'plus'; }).reduce(function (a, m) { return a + m.v; }, 0);
+  if (l.nums.length === 7) sc += 15;
+  return sc;
+}
+/** Seats by banked total, highest first; ties keep seat order. */
+function streakRanked(s) {
+  return s.order.slice().sort(function (a, b) { return s.totals[b] - s.totals[a]; });
+}
+
+function streakFinalizeRound(s) {
+  s.ending = false;
+  s.pending = null; s.work = []; s.lastRound = {};
+  s.order.forEach(function (id) {
+    if (FR.pure.seats.status(s.seats, id) === 'busted') { s.lastRound[id] = 0; return; }
+    s.lastRound[id] = streakScoreLine(s.lines[id]);
+    s.totals[id] += s.lastRound[id];
+  });
+  var leader = streakRanked(s)[0];
+  if (s.totals[leader] >= STREAK_GOAL) {
+    s.phase = 'gameOver'; s.winner = leader; s.banner = '🏆 ' + s.names[leader] + ' wins with ' + s.totals[leader] + '!';
+  } else { s.phase = 'roundEnd'; s.banner = 'Round ' + s.round + ' complete'; }
+  return s;
 }

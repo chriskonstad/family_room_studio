@@ -12,6 +12,6 @@ export default [
   {
     name: 'eighteen words found',
     as: 'p1', players: 3,
-    messages: [STATE, {"t": "mine", "words": ["angel", "cookie", "agones", "glossy", "cogs", "lies", "silk", "coils", "logos", "yogis", "goose", "loose", "slick", "sole", "cell", "kilos", "goes", "lice"], "ack": null}]
+    messages: [STATE, {"t": "private", "p": {"words": ["angel", "cookie", "agones", "glossy", "cogs", "lies", "silk", "coils", "logos", "yogis", "goose", "loose", "slick", "sole", "cell", "kilos", "goes", "lice"], "ack": null}}]
   }
 ];

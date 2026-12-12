@@ -7,13 +7,7 @@
 
 function createGame(Table, root) {
   const MY = Table.me.id;
-  const MAX_PHRASES_PER_PLAYER = 25;   // sanity cap, not a target
-  const TURN_SECONDS = 60;
-  const ROUNDS = [
-    { name:'Describe it!',  hint:'Say anything except the words on the card.' },
-    { name:'One word only!', hint:'A single word. Choose wisely.' },
-    { name:'Act it out!',    hint:'No words, no sounds. Charades!' },
-  ];
+  const TURN_SECONDS = FISHBOWL_TURN_SECONDS;
   let view = null;
   let myEntryDone = false;
   let myAdded = 0;            // phrases I've dropped in (local echo)
@@ -33,168 +27,6 @@ function createGame(Table, root) {
   function raw(haptic, sound) {
     try { if (haptic && Table.haptic) Table.haptic(haptic); } catch (e) {}
     try { if (sound && Table.sound) Table.sound(sound); } catch (e) {}
-  }
-  let G = null;
-
-  // Seeded from the table: the deal replays exactly under `--seed`, which is what makes
-  // a fuzz failure something you can look at rather than a rumour.
-  const rng = FR.rng(Table.seed);
-  const shuffle = a => rng.shuffle(a);
-
-  // ---------- host ----------
-  function initGame(players) {
-    clock.start();
-    const teams = Table.teams.filter(t => t.playerIds.length > 0);
-    G = {
-      phase:'entry', names:{}, emojis:{},
-      teams: teams.map(t => ({ id:t.id, name:t.name, color:t.color, playerIds:t.playerIds.slice(), score:0, giverIdx:0 })),
-      seats: players.map(p => p.id),   // the roster FR.host checks senders against
-      done:{}, counts:{}, phrases:[],
-      round:0, teamIdx:0, bowl:[], current:null, secondsLeft:null,
-    };
-    players.forEach(p => { G.names[p.id]=p.name; G.emojis[p.id]=p.emoji; G.done[p.id]=false; G.counts[p.id]=0; });
-    G.banner = 'Fill the bowl!';
-  }
-
-  function everyoneDone(){ return Object.values(G.done).every(Boolean); }
-  function currentTeam(){ return G.teams[G.teamIdx % G.teams.length]; }
-  function currentGiver(){ const t=currentTeam(); return t.playerIds[t.giverIdx % t.playerIds.length]; }
-
-  function startRound() {
-    G.bowl = shuffle(G.phrases.map((_,i)=>i));
-    G.phase = 'turnReady';
-  }
-  function beginTurn() {
-    G.phase = 'turn';
-    G.current = G.bowl[0];
-    // The clock counts down on the host's timers, not on Date.now() deltas: timers
-    // freeze while the table is paused, so a wall-clock deadline would silently eat
-    // the guesser's remaining seconds the moment somebody's phone drops.
-    G.secondsLeft = TURN_SECONDS;
-    G.turnEnds = clock.deadlineIn(TURN_SECONDS);
-    timer.after('turn', TURN_SECONDS*1000, () => { endTurn(); syncAll(); });
-    timer.every('turnTick', 1000, () => { G.secondsLeft = Math.max(0, G.secondsLeft - 1); });
-  }
-  function endTurn() {
-    timer.cancel('turn');
-    timer.cancel('turnTick');
-    G.secondsLeft = null;
-    const t = currentTeam();
-    t.giverIdx++;
-    G.teamIdx++;
-    G.current = null;
-    G.phase = G.bowl.length ? 'turnReady' : 'roundOver';
-  }
-  function got() {
-    currentTeam().score++;
-    G.bowl.shift();
-    if (!G.bowl.length) { endTurn(); return; }        // bowl empty ends round (and turn)
-    G.current = G.bowl[0];
-  }
-  function skip() {
-    if (G.bowl.length < 2) return;                    // nothing to swap to
-    G.bowl.push(G.bowl.shift());
-    G.current = G.bowl[0];
-  }
-  function nextRoundOrEnd() {
-    if (G.round + 1 >= ROUNDS.length) {
-      const ranked = G.teams.slice().sort((a,b)=>b.score-a.score);
-      G.phase='gameOver';
-      timer.cancelAll();          // nothing may tick under the results screen
-      Table.endGame({
-        winnerId: ranked[0].id,
-        title: ranked[0].score===ranked[1]?.score ? 'It’s a tie!' : undefined,
-        standings: ranked.map(t => ({ teamId:t.id, score:t.score })),
-      });
-      return;
-    }
-    G.round++; startRound();
-  }
-
-  // The move space, declared.
-  //
-  // FISHBOWL is the awkward one: its first phase is free TEXT, which no bot can invent
-  // and no `options` should pretend to enumerate. So the split is honest — everything
-  // that is a choice is declared here, and the one thing that is authorship (the phrase
-  // itself) is supplied by the bundle's bot.mjs when the harness plays it.
-  const timer = FR.timers();
-  // The turn countdown is anchored to the host's clock (FR.clock): the state
-  // carries `now` and the turn's end in that time, so a phone rebuilt from
-  // its history shows the same seconds as one that never dropped.
-  const clock = FR.clock(Table.isHost ? timer : null);
-  const isGiver = (ctx) => ctx.from === currentGiver();
-  let table = null;
-  function buildTable() {
-    return FR.host({
-      state: G, timers: timer, hostId: MY,
-      players: G.seats,   // so a stale or unseated id can't send anything
-      phase: () => G.phase,
-      publish: syncAll,
-      intents: {
-        // Free text: playable, but not enumerable. Hidden from legalMoves on purpose.
-        addPhrase: { hidden: true, phase: 'entry',
-          when: (ctx) => !G.done[ctx.from] && G.counts[ctx.from] < MAX_PHRASES_PER_PLAYER,
-          run: (ctx) => {
-            const phrase = String(ctx.msg.phrase||'').trim().slice(0, 40);
-            if (!phrase) return;
-            G.phrases.push(phrase);
-            G.counts[ctx.from]++;
-          } },
-        doneEntry: { phase: 'entry',
-          when: (ctx) => G.counts[ctx.from] > 0 && !G.done[ctx.from],
-          run: (ctx) => {
-            G.done[ctx.from] = true;
-            if (everyoneDone()) { G.phrases = shuffle(G.phrases); startRound(); }
-          } },
-        begin: { phase: 'turnReady', when: isGiver, run: () => beginTurn() },
-        got:   { phase: 'turn',      when: isGiver, run: () => got() },
-        skip:  { phase: 'turn',      when: isGiver, run: () => skip() },
-        next:  { host: true, phase: 'roundOver', run: () => nextRoundOrEnd() }
-      }
-    });
-  }
-
-  function publicState() {
-    return {
-      phase:G.phase, round:G.round, roundName:ROUNDS[G.round].name, roundHint:ROUNDS[G.round].hint,
-      names:G.names, emojis:G.emojis,
-      teams: G.teams.map(t => ({ id:t.id, name:t.name, color:t.color, score:t.score })),
-      totalPhrases: G.phrases.length,
-      counts: {...G.counts},
-      dones: {...G.done},
-      writing: Object.keys(G.done).filter(id => !G.done[id]),
-      activeTeamId: (G.phase==='turnReady'||G.phase==='turn') ? currentTeam().id : null,
-      giver: (G.phase==='turnReady'||G.phase==='turn') ? currentGiver() : null,
-      bowlLeft: G.bowl.length,
-      now: clock.now(),
-      turnEnds: G.phase==='turn' ? G.turnEnds : null,
-      secondsLeft: G.phase==='turn' ? G.secondsLeft : null,
-      canSkip: G.bowl.length >= 2,
-    };
-  }
-  function syncAll() {
-    const s = publicState();
-    clock.see(s);
-    Table.broadcast({ t:'state', s });
-    // the current phrase goes ONLY to the giver
-    if (G.phase === 'turn' && G.current != null) {
-      const phrase = G.phrases[G.current];
-      if (currentGiver() === MY) { view = {...s, phrase}; startLocalTimer(); render(); return; }
-      Table.sendTo(currentGiver(), { t:'phrase', phrase, secondsLeft: s.secondsLeft, turnEnds: G.turnEnds });
-    }
-    view = s; startLocalTimer(); render();
-  }
-
-  // ---------- wiring ----------
-  if (Table.isHost) {
-    Table.onStart(players => { initGame(players); table = buildTable(); syncAll(); });
-    Table.onMessage((from, msg) => { if (table) table.handle(from, msg); });
-  } else {
-    Table.onStart(() => { view=null; render(); });
-    Table.onMessage((_f, msg) => {
-      if (msg.t === 'state') { view = msg.s; clock.see(msg.s); startLocalTimer(); render(); }
-      else if (msg.t === 'phrase') { view = {...view, phrase: msg.phrase, turnEnds: msg.turnEnds ?? view?.turnEnds}; startLocalTimer(); render(); }
-    });
   }
 
   // While someone is typing a phrase, other players' adds must NOT rebuild the
@@ -237,7 +69,7 @@ function createGame(Table, root) {
       <span class="n">${esc(t.name.replace(' Team',''))}</span><span class="s">${t.score}</span></div>`).join('') + `</div>`;
 
   function secondsNow() {
-    if (view.turnEnds != null) return Math.max(0, Math.ceil(clock.left(view.turnEnds)));
+    if (view.turnEnds != null && clock) return Math.max(0, Math.ceil(clock.left(view.turnEnds)));
     return view.secondsLeft ?? 0;
   }
   function renderTimerOnly() {
@@ -277,9 +109,9 @@ function createGame(Table, root) {
     // flat buzz on the giver's phone only (nobody else needs to hear it).
     const scoreSig = v.teams.map(t => t.id + ':' + t.score).join('|');
     if (seenScore !== null && scoreSig !== seenScore) {
-      const mine = v.teams.find(t => (t.playerIds || []).includes(MY));
+      // (The public teams carry no rosters; the shell tells each phone its own team.)
       const scoredTeam = v.activeTeamId;
-      feel(mine && mine.id === scoredTeam ? 'win' : 'gain');
+      feel(Table.me.teamId != null && Table.me.teamId === scoredTeam ? 'win' : 'gain');
     }
     seenScore = scoreSig;
 
@@ -385,5 +217,228 @@ function createGame(Table, root) {
     const n = root.querySelector('#next');  if (n) n.onclick = () => Table.send({ t:'next' });
   }
 
+  // ---------- rules: FISHBOWL_CORE, below — pure, so harness/explore.mjs walks its states ----------
+  // The shell runs the core: it routes intents, arms the timers the core declares,
+  // sends each phone its views (the current phrase goes ONLY to the giver, as their
+  // private view) and ends the game when the core says it's over.
+  let clock = null;   // the host's game clock, as this phone last saw it (FR.clock)
+  FR.mountGame(FISHBOWL_CORE, Table, {
+    onWaiting: (ctx) => { clock = ctx.clock; view = null; render(); },
+    onState: (pub, priv, ctx) => {
+      clock = ctx.clock;
+      const next = Object.assign({}, pub, { phrase: priv ? priv.phrase : undefined });
+      // A second's tick moves only the clock: don't rebuild the buttons under the
+      // giver's thumb for it — the countdown redraws itself (renderTimerOnly).
+      const tickOnly = view && sameButClock(view, next);
+      view = next;
+      startLocalTimer();
+      if (tickOnly) renderTimerOnly(); else render();
+    }
+  });
+  function sameButClock(a, b) {
+    const strip = v => JSON.stringify(Object.assign({}, v, { now: 0, secondsLeft: 0 }));
+    return strip(a) === strip(b);
+  }
+
   render();
+}
+
+/* ====================================================================== *
+ * FISHBOWL — the rules, as a pure core.
+ *
+ * Plain data in, plain data out: no Table, no DOM, no clock of its own. The seeded
+ * random stream lives IN the state (`rng`), so the same state and event always give
+ * the same next state — which is what lets harness/explore.mjs walk its states.
+ *
+ * The bowl is a list of indices into `phrases`: a point is the top index leaving the
+ * bowl, a skip sends it to the bottom, and every round refills the bowl with every
+ * phrase. The phrase on top is the one secret — it is the giver's private view and
+ * is never in the public one.
+ *
+ * Time is declared: during a turn the shell runs a 60s `turn` timer and a 1s `tick`
+ * that counts `secondsLeft` down; `turnEnds` is the same end in the host's game time
+ * (useClock), which is what a phone — even one rebuilt from its history — counts to.
+ * ====================================================================== */
+var FISHBOWL_TURN_SECONDS = 60;
+var FISHBOWL_MAX_PHRASES = 25;   // per player: a sanity cap, not a target
+var FISHBOWL_PHRASE_CHARS = 40;
+var FISHBOWL_ROUNDS = [
+  { name: 'Describe it!',   hint: 'Say anything except the words on the card.' },
+  { name: 'One word only!', hint: 'A single word. Choose wisely.' },
+  { name: 'Act it out!',    hint: 'No words, no sounds. Charades!' }
+];
+/* The shell's two default teams, dealt in seat order — what a table gets when the
+ * core is started without the shell's team list (headless, under the explorer). */
+var FISHBOWL_DEFAULT_TEAMS = [
+  { id: 't0', name: 'Red Team', color: '#e0564b' },
+  { id: 't1', name: 'Blue Team', color: '#4a90e0' }
+];
+
+var FISHBOWL_CORE = FR.defineGame({
+  id: 'fishbowl',
+  useClock: true,
+
+  init: function (players, seed, meta) {
+    var names = {}, emojis = {}, done = {}, counts = {};
+    players.forEach(function (p) { names[p.id] = p.name; emojis[p.id] = p.emoji; done[p.id] = false; counts[p.id] = 0; });
+    return {
+      phase: 'entry', order: players.map(function (p) { return p.id; }),
+      names: names, emojis: emojis,
+      teams: fishbowlTeams(players, meta.teams),
+      done: done, counts: counts, phrases: [],
+      round: 0, teamIdx: 0, bowl: [], secondsLeft: null, turnEnds: null,
+      rng: seed >>> 0
+    };
+  },
+
+  phase: function (s) { return s.phase; },
+  players: function (s) { return s.order; },
+
+  intents: {
+    // Free text: playable, but not enumerable — hidden from legalMoves on purpose;
+    // bot.mjs (and explore.mjs's hiddenMoves) supply the phrases.
+    addPhrase: {
+      hidden: true, phase: 'entry',
+      when: function (ctx) {
+        var s = ctx.state;
+        return !s.done[ctx.from] && s.counts[ctx.from] < FISHBOWL_MAX_PHRASES && !!fishbowlPhrase(ctx.msg.phrase);
+      },
+      step: function (ctx) {
+        var s = ctx.state;
+        s.phrases.push(fishbowlPhrase(ctx.msg.phrase));
+        s.counts[ctx.from]++;
+      }
+    },
+    doneEntry: {
+      phase: 'entry',
+      when: function (ctx) { return ctx.state.counts[ctx.from] > 0 && !ctx.state.done[ctx.from]; },
+      step: function (ctx) {
+        var s = ctx.state;
+        s.done[ctx.from] = true;
+        var all = s.order.every(function (id) { return s.done[id]; });
+        if (all) {
+          var r = FR.rng(s.rng);
+          s.phrases = r.shuffle(s.phrases);
+          s.rng = r.state();
+          fishbowlStartRound(s);
+        }
+      }
+    },
+    begin: { phase: 'turnReady', when: fishbowlIsGiver, step: function (ctx) { fishbowlBeginTurn(ctx.state, ctx.now); } },
+    got: {
+      phase: 'turn', when: fishbowlIsGiver,
+      step: function (ctx) {
+        var s = ctx.state;
+        fishbowlTeam(s).score++;
+        s.bowl.shift();
+        if (!s.bowl.length) fishbowlEndTurn(s);       // bowl empty ends the round (and the turn)
+      }
+    },
+    // Nothing to swap to with one phrase left: the button greys out, and the host refuses it.
+    skip: {
+      phase: 'turn',
+      when: function (ctx) { return fishbowlIsGiver(ctx) && ctx.state.bowl.length >= 2; },
+      step: function (ctx) { var s = ctx.state; s.bowl.push(s.bowl.shift()); }
+    },
+    next: {
+      host: true, phase: 'roundOver',
+      step: function (ctx) {
+        var s = ctx.state;
+        if (s.round + 1 >= FISHBOWL_ROUNDS.length) { s.phase = 'gameOver'; return; }
+        s.round++;
+        fishbowlStartRound(s);
+      }
+    }
+  },
+
+  // The turn runs on the host's timers, never on Date.now(): a paused table freezes
+  // them, so a wall-clock deadline would eat the giver's seconds while a phone is away.
+  timers: function (s) {
+    if (s.phase !== 'turn') return {};
+    return { turn: FISHBOWL_TURN_SECONDS * 1000, tick: { key: s.secondsLeft, delayMs: 1000 } };
+  },
+
+  onTimer: function (ctx) {
+    var s = ctx.state;
+    if (ctx.name === 'tick') s.secondsLeft = Math.max(0, s.secondsLeft - 1);
+    else if (ctx.name === 'turn') fishbowlEndTurn(s);
+    return s;
+  },
+
+  publicView: function (s, meta) {
+    var live = s.phase === 'turnReady' || s.phase === 'turn';
+    var round = FISHBOWL_ROUNDS[s.round];
+    return {
+      phase: s.phase, round: s.round, roundName: round.name, roundHint: round.hint,
+      names: s.names, emojis: s.emojis,
+      teams: s.teams.map(function (t) { return { id: t.id, name: t.name, color: t.color, score: t.score }; }),
+      totalPhrases: s.phrases.length,
+      counts: s.counts,
+      dones: s.done,
+      writing: s.order.filter(function (id) { return !s.done[id]; }),
+      activeTeamId: live ? fishbowlTeam(s).id : null,
+      giver: live ? fishbowlGiver(s) : null,
+      bowlLeft: s.bowl.length,
+      now: meta.now,
+      turnEnds: s.phase === 'turn' ? s.turnEnds : null,
+      secondsLeft: s.phase === 'turn' ? s.secondsLeft : null,
+      canSkip: s.bowl.length >= 2
+    };
+  },
+
+  // The phrase on top of the bowl goes to the giver, and to nobody else.
+  privateView: function (s, playerId) {
+    if (s.phase !== 'turn' || !s.bowl.length || playerId !== fishbowlGiver(s)) return null;
+    return { phrase: s.phrases[s.bowl[0]] };
+  },
+
+  terminal: function (s) {
+    if (s.phase !== 'gameOver') return null;
+    var ranked = s.teams.slice().sort(function (a, b) { return b.score - a.score; });
+    var out = {
+      winnerId: ranked[0].id,
+      standings: ranked.map(function (t) { return { teamId: t.id, score: t.score }; })
+    };
+    if (ranked[1] && ranked[0].score === ranked[1].score) out.title = 'It’s a tie!';
+    return out;
+  }
+});
+
+/** The teams with anybody on them, each with its roster in seat order. */
+function fishbowlTeams(players, metaTeams) {
+  var list = metaTeams && metaTeams.length ? metaTeams : FISHBOWL_DEFAULT_TEAMS;
+  return list.map(function (t, k) {
+    var ids = t.playerIds ? t.playerIds.slice() : players.filter(function (p, i) {
+      return p.teamId != null ? p.teamId === t.id : i % list.length === k;
+    }).map(function (p) { return p.id; });
+    return { id: t.id, name: t.name, color: t.color, playerIds: ids, score: 0, giverIdx: 0 };
+  }).filter(function (t) { return t.playerIds.length > 0; });
+}
+/** What a typed phrase becomes in the bowl: trimmed, capped — '' if there's nothing. */
+function fishbowlPhrase(raw) { return String(raw == null ? '' : raw).trim().slice(0, FISHBOWL_PHRASE_CHARS); }
+function fishbowlTeam(s) { return s.teams[s.teamIdx % s.teams.length]; }
+function fishbowlGiver(s) { var t = fishbowlTeam(s); return t.playerIds[t.giverIdx % t.playerIds.length]; }
+function fishbowlIsGiver(ctx) { return ctx.from === fishbowlGiver(ctx.state); }
+
+/** Every phrase back in the bowl, freshly shuffled. */
+function fishbowlStartRound(s) {
+  var r = FR.rng(s.rng);
+  s.bowl = r.shuffle(s.phrases.map(function (_, i) { return i; }));
+  s.rng = r.state();
+  s.phase = 'turnReady';
+}
+function fishbowlBeginTurn(s, now) {
+  s.phase = 'turn';
+  s.secondsLeft = FISHBOWL_TURN_SECONDS;
+  s.turnEnds = now + FISHBOWL_TURN_SECONDS * 1000;
+}
+/** The turn passes to the next team, and the team that just went rotates its giver. */
+function fishbowlEndTurn(s) {
+  // Both kept modulo their size: the same table position is the same state.
+  var t = fishbowlTeam(s);
+  t.giverIdx = (t.giverIdx + 1) % t.playerIds.length;
+  s.teamIdx = (s.teamIdx + 1) % s.teams.length;
+  s.secondsLeft = null;
+  s.turnEnds = null;
+  s.phase = s.bowl.length ? 'turnReady' : 'roundOver';
 }

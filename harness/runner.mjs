@@ -771,18 +771,16 @@ export async function runGame(opts = {}) {
         .map(b => ({ act: b.attrs['data-act'], id: b.attrs['data-id'], text: b.textContent }));
     },
     /**
-     * What the HOST says this player may legally do right now, if the game is built on
-     * FR.host. This is strictly better than reading the DOM: it is the real move space,
-     * including moves a UI expresses as two taps or as typed text, and every move it
-     * returns is one `handle` will accept.
-     * @returns {?Array<Object>} null when the game doesn't use FR.host.
+     * What the HOST's core says this player may legally do right now (FR.mountGame
+     * exposes it). This is the real move space, including moves a UI expresses as two
+     * taps or as typed text, and every move it returns is one stepIntent will accept.
+     * @returns {?Array<Object>} null when the game isn't mounted with FR.mountGame, or
+     *          legalMoves threw (logged as a throw).
      */
     legalMoves(playerId) {
       const host = phones.get(hostId)?.sandbox?.__frHostTable;
       if (!host || typeof host.legalMoves !== 'function') return null;
-      // A throw here used to read as "this game declares no moves", and the fuzzer
-      // fell back to clicking — Liar's Dice was fuzzed that way, never through its
-      // declared move space, and nothing said so. It is a bug in the game; say so.
+      // A throw here is a bug in the game, not "no moves": log it so the game fails.
       try { return host.legalMoves(playerId); }
       catch (e) {
         log.push({ t: clock.now, kind: 'throw', from: hostId,
@@ -792,7 +790,7 @@ export async function runGame(opts = {}) {
     },
 
     /**
-     * The host's intent table, as FR.host describes it: every intent's name and flags.
+     * The host's intent table, as the core describes it: every intent's name and flags.
      * This — not a regex over `Table.send({...})` literals — is the vocabulary a
      * coverage report has to be measured against. HOLD'EM and SCRAMBLE send through a
      * local helper, so the regex found exactly one intent in each (`hello`) and the
@@ -806,8 +804,8 @@ export async function runGame(opts = {}) {
     },
 
     /**
-     * The host table's recent refusals (FR.host's `rejected`), or null when the game
-     * isn't built on FR.host. This is what lets the fuzzer assert the invariant that
+     * The host's recent refusals, or null when the game isn't mounted with
+     * FR.mountGame. This is what lets the fuzzer assert the invariant that
      * matters most under hostile input: a REFUSED intent must change nothing — if the
      * refusal list grew but the published state moved, some side channel mutated state
      * outside the reducer's guards.
@@ -817,13 +815,22 @@ export async function runGame(opts = {}) {
       if (!host) return null;
       try { return host.rejected; } catch (e) { return null; }
     },
-    /** Every refusal the host has ever made (FR.host's refusedTotal), or null. */
+    /** Every refusal the host has ever made, or null. */
     refusedTotal() {
       const host = phones.get(hostId)?.sandbox?.__frHostTable;
       if (!host) return null;
       try { return typeof host.refusedTotal === 'number' ? host.refusedTotal : null; } catch (e) { return null; }
     },
-    /** True while the host table is frozen by a hold or sequence (FR.host's `busy`). */
+    /** The host core's current state, and the timers its shell has armed (name -> key). */
+    hostState() {
+      const host = phones.get(hostId)?.sandbox?.__frHostTable;
+      return host && host.getState ? host.getState() : null;
+    },
+    hostArmed() {
+      const host = phones.get(hostId)?.sandbox?.__frHostTable;
+      return host ? host.armed : null;
+    },
+    /** True while the core is frozen (`frozen(state)`). */
     busy() {
       const host = phones.get(hostId)?.sandbox?.__frHostTable;
       try { return !!(host && host.busy); } catch (e) { return false; }
@@ -1035,6 +1042,12 @@ export async function runGame(opts = {}) {
       if (!p) return null;
       return { id: p.id, isHost: p.isHost, generation: p.generation, cfg: p.cfg,
                timeline: p.timeline, outbox: p.outbox };
+    },
+    /** A copy of a global the phone's page set (a probe a test game left on window). */
+    pageGlobal(playerId, name) {
+      const p = phones.get(playerId);
+      const v = p && p.sandbox ? p.sandbox[name] : undefined;
+      return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
     },
     /** Every message that crossed the wire — the authoritative record for assertions. */
     wire(kind) { return kind ? log.filter(e => e.kind === kind) : log; },

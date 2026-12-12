@@ -6,10 +6,9 @@
 
 function createGame(Table, root) {
   const MY = Table.me.id;
-  const TRACK_SECONDS = 60;
+  const TRACK_SECONDS = TEMPO_TRACK_SECONDS;
 
-  let view = null;         // shared: phase + live scores
-  let G = null;            // host: scores/finished
+  let view = null;         // shared: phase + live scores (the core's public view)
   let run = null;          // local run state {seed, beats:[times], idx, score, combo, best, timer, audio}
 
   /// Game-feel shim, so a bundle still runs on a harness that predates
@@ -36,66 +35,13 @@ function createGame(Table, root) {
     return beats.sort((a,b)=>a-b);
   }
 
-  // ---------- host ----------
-  function initGame(players) {
-    G = { order:players.map(p=>p.id), names:{}, emojis:{}, scores:{}, finished:{}, phase:'ready',
-          seed: Table.seed, at:{} };
-    players.forEach(p => { G.names[p.id]=p.name; G.emojis[p.id]=p.emoji; G.scores[p.id]=0; G.finished[p.id]=false; });
-  }
-  // The move space. TEMPO is unusual: the real play is TAPPING TO A BEAT on your own
-  // device, which is a timing skill and not a discrete choice — so the only host-visible
-  // moves are "start the track", "here's my running score" and "I'm finished". A bot
-  // can't be good at TEMPO, but it can prove the game starts, scores and ends cleanly,
-  // which is what actually breaks.
-  let table = null;
-  function buildTable() {
-    return FR.host({
-      state: G, players: G.order, timers: FR.timers(), hostId: MY,
-      phase: () => G.phase,
-      publish: syncAll,
-      intents: {
-        go:    { host: true, phase: 'ready', run: () => { G.phase = 'playing'; } },
-        // A running score is a stream, not a choice — playable, but nothing to enumerate.
-        // A TEMPO score only ever goes up, so the host keeps the best it has heard.
-        // Taking the latest instead let a phone that reloaded mid-track — back from the
-        // lock screen, its run restarted at zero — wipe out everything it had scored.
-        // `at` is where in the track that score was made, so a reloaded phone can pick
-        // the same track up at the same beat rather than start a fresh 60 seconds.
-        score: { hidden: true, phase: 'playing',
-                 run: (ctx) => {
-                   G.scores[ctx.from] = Math.max(G.scores[ctx.from] || 0, Number(ctx.msg.score) || 0);
-                   const at = Number(ctx.msg.at);
-                   if (isFinite(at)) G.at[ctx.from] = Math.max(G.at[ctx.from] || 0, Math.min(TRACK_SECONDS, at));
-                 } },
-        done:  { phase: 'playing',
-                 when: (ctx) => !G.finished[ctx.from],
-                 options: () => [{ score: 0 }],   // a bot finishes; a human finishes better
-                 run: (ctx) => {
-                   G.scores[ctx.from] = Math.max(G.scores[ctx.from] || 0, Number(ctx.msg.score) || 0);
-                   G.finished[ctx.from] = true;
-                   if (G.order.every(id => G.finished[id])) {
-                     G.phase = 'over';
-                     const r = FR.standings.byScore(G.scores);
-                     Table.endGame({ winnerId: r.winnerId, standings: r.standings });
-                   }
-                 } }
-      }
-    });
-  }
-  function publicState() {
-    return { phase:G.phase, seed:G.seed, names:G.names, emojis:G.emojis, order:G.order,
-             scores:{...G.scores}, finished:{...G.finished}, at:{...G.at} };
-  }
-  function syncAll(){ const s = publicState(); Table.broadcast({ t:'state', s }); onState(s); }
-
-  // ---------- wiring ----------
-  if (Table.isHost) {
-    Table.onStart(players => { initGame(players); table = buildTable(); syncAll(); });
-    Table.onMessage((from, msg) => { if (table) table.handle(from, msg); });
-  } else {
-    Table.onStart(() => { view=null; render(); });
-    Table.onMessage((_f, msg) => { if (msg.t === 'state') onState(msg.s); });
-  }
+  // ---------- rules: TEMPO_CORE, below — pure, so harness/explore.mjs walks every state ----------
+  // The shell runs the core: it routes intents, sends each phone the public state and
+  // ends the game when the core says it's over. Judging stays on each phone.
+  FR.mountGame(TEMPO_CORE, Table, {
+    onWaiting: () => { view = null; render(); },
+    onState: pub => onState(pub)
+  });
   function onState(s) {
     const wasPlaying = view && view.phase === 'playing';
     view = s;
@@ -329,4 +275,78 @@ function createGame(Table, root) {
   }
 
   render();
+}
+
+/* ====================================================================== *
+ * TEMPO — the rules, as a pure core.
+ *
+ * TEMPO is unusual: the real play is TAPPING TO A BEAT on your own device, which is
+ * a timing skill and not a discrete choice — so the only host-visible moves are
+ * "start the track", "here's my running score" and "I'm finished". The host has no
+ * clock of its own: each phone's track runs out and reports `done` by itself.
+ *
+ * Plain data in, plain data out: no Table, no DOM, no clock. The seed is carried in
+ * the state so every phone (and every rebuilt phone) builds the same track from it.
+ * ====================================================================== */
+var TEMPO_TRACK_SECONDS = 60;
+
+var TEMPO_CORE = FR.defineGame({
+  id: 'tempo',
+
+  init: function (players, seed) {
+    var s = { phase: 'ready', seed: seed >>> 0, order: [], names: {}, emojis: {},
+              scores: {}, finished: {}, at: {} };
+    players.forEach(function (p) {
+      s.order.push(p.id); s.names[p.id] = p.name; s.emojis[p.id] = p.emoji;
+      s.scores[p.id] = 0; s.finished[p.id] = false;
+    });
+    return s;
+  },
+
+  phase: function (s) { return s.phase; },
+  players: function (s) { return s.order; },
+
+  intents: {
+    go: { host: true, phase: 'ready', step: function (ctx) { ctx.state.phase = 'playing'; } },
+    // A running score is a stream, not a choice — playable, but nothing to enumerate.
+    // A TEMPO score only ever goes up, so the host keeps the best it has heard.
+    // Taking the latest instead let a phone that reloaded mid-track — back from the
+    // lock screen, its run restarted at zero — wipe out everything it had scored.
+    // `at` is where in the track that score was made, so a reloaded phone can pick
+    // the same track up at the same beat rather than start a fresh 60 seconds.
+    score: { hidden: true, phase: 'playing',
+             step: function (ctx) {
+               var s = ctx.state;
+               s.scores[ctx.from] = Math.max(s.scores[ctx.from] || 0, tempoPoints(ctx.msg.score));
+               var at = Number(ctx.msg.at);
+               if (isFinite(at)) s.at[ctx.from] = Math.max(s.at[ctx.from] || 0, Math.min(TEMPO_TRACK_SECONDS, at));
+             } },
+    done: { phase: 'playing',
+            when: function (ctx) { return !ctx.state.finished[ctx.from]; },
+            options: function () { return [{ score: 0 }]; },   // a bot finishes; a human finishes better
+            step: function (ctx) {
+              var s = ctx.state;
+              s.scores[ctx.from] = Math.max(s.scores[ctx.from] || 0, tempoPoints(ctx.msg.score));
+              s.finished[ctx.from] = true;
+              if (s.order.every(function (id) { return s.finished[id]; })) s.phase = 'over';
+            } }
+  },
+
+  publicView: function (s) {
+    return { phase: s.phase, seed: s.seed, names: s.names, emojis: s.emojis, order: s.order,
+             scores: s.scores, finished: s.finished, at: s.at };
+  },
+
+  terminal: function (s) {
+    if (s.phase !== 'over') return null;
+    var r = FR.standings.byScore(s.scores);
+    return { winnerId: r.winnerId, standings: r.standings };
+  }
+});
+
+/** A reported score as points: a finite, non-negative number, else 0. A string like
+ *  "1e999" reads as Infinity, which no wire can carry (it broadcasts as null). */
+function tempoPoints(v) {
+  var n = Number(v);
+  return isFinite(n) && n > 0 ? n : 0;
 }

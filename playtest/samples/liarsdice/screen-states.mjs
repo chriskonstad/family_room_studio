@@ -19,7 +19,7 @@ const base = {
 export default [
   {
     name: 'sixteen seats, the bluff that ends it',
-    payload: { t: 'table', s: { ...base, phase: 'gameOver',
+    payload: { t: 'state', s: { ...base, phase: 'gameOver',
       diceCount: each((id) => id === 'p0' ? 2 : 0), loser: 'p7',
       banner: 'Wolfgang-Amadeus caught the bluff. MMMMMMMMMMMM loses a die.',
       reveal: { challenger: 'p0', bid: { qty: 2, face: 3 }, actual: 1, bidWasTrue: false,
@@ -27,7 +27,7 @@ export default [
   },
   {
     name: 'sixteen seats, opening bid, every cup full',
-    payload: { t: 'table', s: { ...base, phase: 'bidding', round: 1, totalDice: 80, eliminated: [],
+    payload: { t: 'state', s: { ...base, phase: 'bidding', round: 1, totalDice: 80, eliminated: [],
       diceCount: each(() => 5), current: 'p15', lastBid: null, lastBidder: null, loser: null, reveal: null,
       banner: 'Round 1: WWWWWWWWWWWW opens the bidding' } }
   }

@@ -41,7 +41,7 @@ export default [
     messages: [
       { t: 'state', s: { ...base, phase: 'turn', totalPhrases: 40, counts: each(() => 4), dones: each(() => true),
         writing: [], activeTeamId: 't2', giver: 'p1', bowlLeft: 40, now: 0, turnEnds: 60000, secondsLeft: 60, canSkip: true } },
-      { t: 'phrase', phrase: 'Supercalifragilisticexpialidocious song', secondsLeft: 60, turnEnds: 60000 }
+      { t: 'private', p: { phrase: 'Supercalifragilisticexpialidocious song' } }
     ]
   }
 ];

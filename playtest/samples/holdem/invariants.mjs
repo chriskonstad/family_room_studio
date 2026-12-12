@@ -161,7 +161,7 @@ export default function holdemInvariants({ table, players, done, result }) {
   }
 
   // Whoever the room is waiting on must actually be able to act. If this ever
-  // disagrees with FR.host's own idea of the turn, every intent is refused and
+  // disagrees with the core's own idea of the turn (its seats), every intent is refused and
   // the hand sits there forever — the exact shape of a game-night freeze.
   if (s.phase === 'betting' && s.toAct) {
     if (s.status[s.toAct] !== 'active') {
@@ -185,7 +185,9 @@ export default function holdemInvariants({ table, players, done, result }) {
   const holes = {};
   for (const e of table.wire('sendTo')) {
     const p = e.payload;
-    if (p && p.t === 'hole' && p.hand === s.hand && Array.isArray(p.cards)) holes[e.to] = p.cards;
+    // The core's privateView, as FR.mountGame sends it: { t: 'private', p: { hand, cards } }.
+    const d = p && p.t === 'private' ? p.p : null;
+    if (d && d.hand === s.hand && Array.isArray(d.cards)) holes[e.to] = d.cards;
   }
   const owner = {};
   for (const id of Object.keys(holes)) {

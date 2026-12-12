@@ -21,20 +21,21 @@ const view = (over) => ({
   phase: 'bidding', round: 1, names: each((id, i) => NAMES[i]), emojis: each((id, i) => EMOJIS[i]),
   order: ids.slice(), diceCount: each(() => 5), current: 'p1', lastBid: { qty: 24, face: 5 },
   lastBidder: 'p0', banner: 'Wolfgang-Amadeus bid 24 x 5. Maximilianne W. to bid or call.',
-  totalDice: 80, loser: null, eliminated: [], reveal: null,
-  ownDice: [1, 3, 5, 5, 6], legalBids: [], ...over
+  totalDice: 80, loser: null, eliminated: [], reveal: null, ...over
 });
+/* Each phone is sent its own hand privately (before the table, as FR.mountGame does). */
+const hand = (legalBids = []) => ({ t: 'private', p: { ownDice: [1, 3, 5, 5, 6], legalBids } });
 
 export default [
   {
     name: 'sixteen wide names, bidding, your turn',
     as: 'p1', players: 16,
-    messages: [{ t: 'state', s: view({ legalBids: [{ qty: 24, face: 6 }, { qty: 25, face: 2 }] }) }]
+    messages: [hand([{ qty: 24, face: 6 }, { qty: 25, face: 2 }]), { t: 'state', s: view() }]
   },
   {
     name: 'sixteen wide names, the dice revealed',
     as: 'p1', players: 16,
-    messages: [{ t: 'state', s: view({
+    messages: [hand(), { t: 'state', s: view({
       phase: 'revealed', current: null, diceCount: each((id) => id === 'p0' ? 4 : 5),
       banner: 'Maximilianne W. caught the bluff. Wolfgang-Amadeus loses a die.',
       reveal: { challenger: 'p1', bid: { qty: 24, face: 5 }, actual: 19, bidWasTrue: false,

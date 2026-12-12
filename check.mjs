@@ -3,86 +3,124 @@
  * check.mjs — everything, in one command.
  *
  *   node check.mjs            # the gate: run before every commit; CI runs exactly this
- *   node check.mjs --quick    # while iterating: skips the phone layouts and the mutants
+ *   node check.mjs --quick    # while iterating: skips the phone layouts
+ *   node check.mjs --mutants  # also each changed game's mutants (--all-mutants: every game)
  *
- * Green means a game imports cleanly, plays to a finish under every kind of pressure the
- * harness knows, fits on every phone without scrolling, keeps every secret, and that the
- * suite itself still catches the bugs it claims to. The only thing left a Mac could tell
- * you is how it FEELS — haptics, and whether the round takes too long.
+ * Green means a game imports cleanly, its rules hold in every state the explorer walks,
+ * it plays to a finish under every kind of pressure the harness knows, and it fits on
+ * every phone without scrolling. The only thing left a Mac could tell you is how it
+ * FEELS — haptics, and whether the round takes too long.
  *
- *   1. conformance   the shared Table SDK still matches the spec both harnesses are held to
- *   2. fr-game       the game-structure library's own suite, including its fuzz soak
- *   3. fr-screen     the shared-screen drawing vocabulary both renderers honour
- *   4. timer shim    the pausable clock: freezes on pause, stale clears kill nothing
- *   4b. tooling      the harness's own tests: the validator, version check, mutant
- *                    runner, the runner's model of the shell, playtest's modes, the
- *                    screen probe — each once wrong in a way that reported green
- *   5. validate      every bundle would import cleanly into the app
- *   6. versions      every game that changed bumped its manifest version
- *   7. playtest      every bundle plays to a finish under bots: hostile input, pauses,
- *                    warm and cold reconnects, real button presses, a TV coming and going
- *   8. screens       every shared screen draws at six shapes, fits, and leaks nothing
- *   9. phones        every phone screen, laid out by WebKit at six device sizes: nothing
- *                    clipped, overlapping, under the home bar, too small to tap, or
- *                    needing a scroll                           (needs: npm ci + webkit)
- *  10. bundle tests  each bundle's own *.test.mjs — worked examples a fuzzer can't judge
- *  11. mutants       each bundle's mutants.mjs: known bugs put back on purpose, every one
- *                    of which the suite above must catch
+ *   conformance   the shared Table SDK still matches the spec both harnesses are held to
+ *   fr-game       the game library's suites: building blocks, defineGame, mountGame
+ *   TLA+          the shell's protocols model-checked, and the real code held to them
+ *   fr-screen     the shared-screen drawing vocabulary both renderers honour
+ *   timer shim    the pausable clock: freezes on pause, stale clears kill nothing
+ *   tooling       the harness's own tests — each once wrong in a way that reported green
+ *   validate      every bundle would import cleanly into the app
+ *   versions      every game that changed bumped its manifest version
+ *   explore       every game's pure core, walked state by state, plus random whole games
+ *   playtest      every bundle plays to a finish under bots: hostile input, pauses,
+ *                 warm and cold reconnects, real button presses, a TV coming and going
+ *   screens       every shared screen draws at six shapes, fits, and leaks nothing
+ *   phones        every phone screen, laid out by WebKit at six device sizes: nothing
+ *                 clipped, overlapping, under the home bar, too small to tap, or
+ *                 needing a scroll                              (needs: npm ci + webkit)
+ *   bundle tests  each bundle's own *.test.mjs — worked examples a fuzzer can't judge
+ *   mutants       opt-in, not the gate: known bugs put back on purpose, which the suite
+ *                 must catch — a check on the tests rather than on the games
  *
+ * Everything runs in parallel — independent steps, and the heavy ones split per game —
+ * on as many workers as the machine has cores (FR_JOBS=n to override). Each job prints
+ * one line with its time; a failing job prints its whole output (--verbose: every job).
  * Exit code 0 clean, 1 something failed.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readdirSync, existsSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { changedGames } from './harness/bumps.mjs';
 
 const REPO = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const quick = args.includes('--quick');
+const verbose = args.includes('--verbose');
+const allMutants = args.includes('--all-mutants');
+const mutants = allMutants || args.includes('--mutants');
 
-/* A bundle may ship tests beside its game: `rules.test.mjs` (HOLD'EM's evaluator against
- * worked examples), `hands.test.mjs` (whole hands through the real reducer). Discovered,
- * not listed, so the next game that needs one is covered by writing the file. */
 const samples = join(REPO, 'playtest/samples');
-const bundleTests = readdirSync(samples).sort().flatMap(d =>
-  existsSync(join(samples, d)) && existsSync(join(samples, d, 'manifest.json'))
-    ? readdirSync(join(samples, d)).filter(f => f.endsWith('.test.mjs')).sort()
-        .map(f => [`${d} ${f.replace('.test.mjs', '')}`, `playtest/samples/${d}/${f}`, []])
-    : []);
-
-/* Every check below walks playtest/samples with --all, and a walk over nothing passes.
- * A gate that ran no game at all must not say green. */
-const bundleCount = readdirSync(samples).filter(d => existsSync(join(samples, d, 'manifest.json'))).length;
-if (!bundleCount) {
+const games = readdirSync(samples).filter(d => existsSync(join(samples, d, 'manifest.json'))).sort();
+// A gate that ran no game at all must not say green.
+if (!games.length) {
   console.log(`✗ no bundles in ${samples} — every check would pass by checking nothing`);
   process.exit(1);
 }
 
-const steps = [
-  ['Table SDK conformance', 'conformance/run-studio.mjs', []],
-  ['fr-game library',       'sdk/fr-game.test.mjs',       []],
-  ['fr-screen library',     'sdk/fr-screen.test.mjs',     []],
-  ['timer shim',            'sdk/table-sdk.test.mjs',      []],
-  ['tooling self-tests',    'harness/harness.test.mjs',    []],
-  ['bundle validation',     'validate.mjs',               ['--all', '--strict']],
-  ['version bumps',         'harness/bumps.mjs',          []],
-  ['headless playtest',     'harness/playtest.mjs',       ['--all', '--games', quick ? '10' : '24']],
-  ['shared screens',        'harness/screen.mjs',         ['--all', '--games', '4']],
-  ...(quick ? [] : [['phone layouts', 'harness/phone.mjs', ['--all', '--max', '6']]]),
-  ...bundleTests,
-  ...(quick ? [] : [['mutants', 'harness/mutants.mjs', []]])
+/* [label, script, args, weight] — weight is a rough cost, so the long jobs start first. */
+const jobs = [
+  ['Table SDK conformance', 'conformance/run-studio.mjs', [], 1],
+  ['fr-game library',       'sdk/fr-game.test.mjs',       [], 1],
+  ['fr-game pure core',     'sdk/fr-core.test.mjs',       [], 1],
+  ['fr-screen library',     'sdk/fr-screen.test.mjs',     [], 1],
+  ['timer shim',            'sdk/table-sdk.test.mjs',     [], 1],
+  ['tooling self-tests',    'harness/harness.test.mjs',   [], 4],
+  ['explorer self-tests',   'harness/explore.test.mjs',   [], 1],
+  ['TLA+ specs & traces',   'tla/run-tla.mjs',            ['--cpu'], 6],
+  ['bundle validation',     'validate.mjs',               ['--all', '--strict'], 1],
+  ['version bumps',         'harness/bumps.mjs',          [], 1]
 ];
+for (const g of games) {
+  jobs.push([`explore ${g}`,  'harness/explore.mjs',  [g], 5]);
+  jobs.push([`playtest ${g}`, 'harness/playtest.mjs', [g, '--games', '24'], 4]);
+  if (existsSync(join(samples, g, 'screen.js'))) jobs.push([`screen ${g}`, 'harness/screen.mjs', [g, '--games', '4'], 2]);
+  if (!quick) jobs.push([`phones ${g}`, 'harness/phone.mjs', [g, '--max', '6'], 5]);
+  // A bundle's own tests beside its game: discovered, not listed.
+  for (const f of readdirSync(join(samples, g)).filter(f => f.endsWith('.test.mjs')).sort()) {
+    jobs.push([`${g} ${f.replace('.test.mjs', '')}`, `playtest/samples/${g}/${f}`, [], 1]);
+  }
+}
+let mutantNote = '';
+if (mutants) {
+  const changed = allMutants ? games : changedGames();
+  const which = (changed || games).filter(g => existsSync(join(samples, g, 'mutants.mjs')));
+  for (const g of which) jobs.push([`mutants ${g}`, 'harness/mutants.mjs', [g], 20]);
+  mutantNote = allMutants ? 'every game' : changed ? `${which.length} changed game(s)` : 'every game (no base branch to compare with)';
+}
+jobs.sort((a, b) => b[3] - a[3]);
 
-let failed = 0;
-const t0 = Date.now();
-for (const [label, script, extra] of steps) {
-  process.stdout.write(`\n── ${label} ${'─'.repeat(Math.max(0, 46 - label.length))}\n`);
-  const run = spawnSync(process.execPath, [join(REPO, script), ...extra], { cwd: REPO, stdio: 'inherit' });
-  if (run.status !== 0) failed++;
+function run([label, script, extra]) {
+  return new Promise(resolve => {
+    const t0 = Date.now();
+    const child = spawn(process.execPath, [join(REPO, script), ...extra], { cwd: REPO, env: { ...process.env, FORCE_COLOR: '0' } });
+    let out = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { out += d; });
+    child.on('close', status => resolve({ label, status, out, ms: Date.now() - t0 }));
+  });
 }
 
+const workers = Math.max(1, Number(process.env.FR_JOBS) || availableParallelism());
+console.log(`${jobs.length} jobs on ${workers} workers${quick ? ' — QUICK: no phone layouts' : ''}${mutants ? ` — mutants for ${mutantNote}` : ''}`);
+const t0 = Date.now();
+const results = [];
+let next = 0;
+async function worker() {
+  while (next < jobs.length) {
+    const r = await run(jobs[next++]);
+    results.push(r);
+    const secs = (r.ms / 1000).toFixed(1).padStart(6);
+    console.log(`${r.status === 0 ? '✓' : '✗'} ${secs}s  ${r.label}`);
+    if (r.status !== 0 || verbose) console.log(r.out.replace(/^/gm, '    '));
+  }
+}
+await Promise.all(Array.from({ length: workers }, worker));
+
+const failed = results.filter(r => r.status !== 0);
 const secs = Math.round((Date.now() - t0) / 1000);
-console.log(failed
-  ? `\n✗ ${failed} of ${steps.length} checks failed (${secs}s)`
-  : `\n✓ all ${steps.length} checks passed (${secs}s)${quick ? ' — QUICK: phone layouts and mutants were not run' : ''}`);
-process.exit(failed ? 1 : 0);
+const slowest = [...results].sort((a, b) => b.ms - a.ms).slice(0, 5).map(r => `${r.label} ${Math.round(r.ms / 1000)}s`).join(', ');
+console.log(`\nslowest: ${slowest}`);
+console.log(failed.length
+  ? `✗ ${failed.length} of ${results.length} jobs failed (${secs}s): ${failed.map(r => r.label).join(', ')}`
+  : `✓ all ${results.length} jobs passed (${secs}s)${quick ? ' — QUICK: phone layouts were not run' : ''}`);
+process.exit(failed.length ? 1 : 0);

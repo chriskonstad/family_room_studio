@@ -21,13 +21,14 @@
  *
  * WHAT KEEPS THE HOLE CARDS HOLE
  *
- * Not care. Routing. The host deals with `Table.sendTo`, and a screen is never a
- * `sendTo` recipient, so the cards are not in the state `screen.js` can see. The
- * private message is `{t:'hole'}` and the public one is `{t:'state'}` — different
- * types ON PURPOSE: the screen harness probes a screen by handing it the host's
- * private payloads, and a screen that stashed whatever arrived under one shared
- * type would render a player's cards onto the wall of the room it was meant to
- * protect. Two names, and that is unwritable.
+ * Not care. Routing. The rules are a pure core (HOLDEM_CORE, at the bottom) and the
+ * hole cards leave it only through `privateView`, which FR.mountGame sends to that one
+ * phone with `Table.sendTo` — and a screen is never a `sendTo` recipient, so the cards
+ * are not in the state `screen.js` can see. The private message is `{t:'private'}` and
+ * the public one is `{t:'state'}` — different types ON PURPOSE: the screen harness
+ * probes a screen by handing it the host's private payloads, and a screen that stashed
+ * whatever arrived under one shared type would render a player's cards onto the wall
+ * of the room it was meant to protect. Two names, and that is unwritable.
  *
  * Cards on the wire are numbers (`{r:2..14, s:0..3}`), never 'Ah' — a private
  * payload with no readable text in it cannot be accidentally drawn as something
@@ -47,539 +48,34 @@
  * Blinds climb every few hands, which is both how a tournament feels and the
  * reason this terminates: eventually the big blind is bigger than a stack, every
  * hand is all-in, and somebody wins the table. A poker game that can run forever
- * is a poker game the harness cannot prove finishes.
+ * is a poker game the harness cannot prove finishes. (Betting makes the whole
+ * tournament far too big to walk state by state; `explore.mjs` walks the first
+ * hands exhaustively and `tournament.test.mjs` plays whole tournaments on the core.)
  */
 
 function createGame(Table, root) {
   const MY = Table.me.id;
   const R = HOLDEM_RULES;
 
-  const START_STACK = 500;
-  /* Small/big blind by level. The last level is bigger than any possible stack,
-   * so the tournament cannot outlive it. */
-  const LEVELS = [[5, 10], [10, 20], [20, 40], [40, 80], [75, 150],
-                  [150, 300], [300, 600], [600, 1200], [1500, 3000]];
-  const HANDS_PER_LEVEL = 5;
-  /* A beat with the table frozen, so the room SEES a card land or a pot won
-   * before anything else can happen. `table.hold` is what makes these safe:
-   * no tap during the pause can land, so a dramatic pause can't be raced. */
-  const STREET_MS = 850;
-  const SHOWDOWN_MS = 3200;
-  const FOLDED_WIN_MS = 1700;
-
   const SUIT = ['♠', '♥', '♦', '♣'];
   const isRed = (c) => c.s === 1 || c.s === 2;
 
   let view = null;        // the public state — every phone and the TV render this
-  let myHole = [];        // PRIVATE: only ever arrives by sendTo, never broadcast
-  let myHoleHand = 0;     // which hand those cards belong to
-  let G = null;           // authoritative, host only
+  let priv = null;        // PRIVATE: { hand, cards } — only ever this phone's own deal
 
   /* Game feel, guarded so the bundle still runs on an older harness. */
   const feel = (ev, o) => { try { if (Table.feel) Table.feel(ev, o); } catch (e) {} };
   const dealIn = (n, s) => { try { if (Table.feel && Table.feel.deal) Table.feel.deal(n, s); } catch (e) {} };
 
-  // Seeded from the table: every shuffle replays under `--seed`.
-  const rng = FR.rng(Table.seed);
-  // FR.seats is a close fit for poker's THREE kinds of not-playing: 'folded' and
-  // 'allin' are temporary and cleared when the next hand starts, while busting out
-  // is permanent — and the order players bust IS the finishing order, which is
-  // exactly what FR.standings.byElimination wants at the end.
-  const seats = FR.seats(Table.players.map(p => p.id));
-  const timers = FR.timers();
-  let table = null;
-
-  const st = (id) => seats.status(id);
-  /** Still in this hand — able to act, or all-in and waiting on the cards. */
-  const inHand = () => G.order.filter(id => st(id) === 'active' || st(id) === 'allin');
-  /** Able to act: has chips, hasn't folded, isn't all-in. */
-  const canAct = () => seats.active;
-  const sum = (obj) => Object.keys(obj).reduce((n, k) => n + (obj[k] || 0), 0);
-  const potTotal = () => sum(G.committed);
-
-  /** The first seat after `id` (exclusive) that passes `pred`, or null. */
-  function stepFrom(id, pred) {
-    const n = G.order.length;
-    const at = G.order.indexOf(id);
-    if (at < 0) return null;
-    for (let k = 1; k <= n; k++) {
-      const c = G.order[(at + k) % n];
-      if (pred(c)) return c;
-    }
-    return null;
-  }
-  /** Betting order from the dealer's left — who gets an odd chip in a split. */
-  function orderFromDealer() {
-    const d = G.button;
-    const at = Math.max(0, G.order.indexOf(d));
-    const out = [];
-    for (let k = 1; k <= G.order.length; k++) out.push(G.order[(at + k) % G.order.length]);
-    return out;
-  }
-
-  /* -------------------------------------------------------------- a hand --- */
-
-  function initGame(players) {
-    G = {
-      order: players.map(p => p.id), names: {}, emojis: {},
-      stacks: {}, committed: {}, bet: {}, acted: {}, lastAction: {},
-      hole: {}, board: [], deck: [],
-      hand: 0, level: 0, sb: LEVELS[0][0], bb: LEVELS[0][1],
-      betToMatch: 0, minRaise: 0, toAct: null,
-      phase: 'handEnd', street: 'preflop', banner: '', reveal: null,
-      startChips: 0, lastPot: 0,
-      /* Who has the button. Kept here rather than read from FR.seats, whose dealer is
-       * an index stepped by one each hand: after a bust that index can land on the
-       * same live player twice, who then deals twice while the two seats after them
-       * pay the blinds twice running. */
-      button: players[0].id,
-      handStart: {}           // stacks as each hand began — who busts first when two go at once
-    };
-    players.forEach(p => {
-      G.names[p.id] = p.name; G.emojis[p.id] = p.emoji;
-      G.stacks[p.id] = START_STACK; G.committed[p.id] = 0; G.bet[p.id] = 0;
-    });
-    G.startChips = START_STACK * players.length;
-  }
-
-  function post(id, amount) {
-    const amt = Math.max(0, Math.min(amount, G.stacks[id]));
-    G.stacks[id] -= amt;
-    G.bet[id] = (G.bet[id] || 0) + amt;
-    G.committed[id] = (G.committed[id] || 0) + amt;
-    if (G.stacks[id] === 0) seats.setStatus(id, 'allin');
-    return amt;
-  }
-
-  function startHand() {
-    G.hand++;
-    G.level = Math.min(LEVELS.length - 1, Math.floor((G.hand - 1) / HANDS_PER_LEVEL));
-    G.sb = LEVELS[G.level][0];
-    G.bb = LEVELS[G.level][1];
-
-    // Everyone not busted is live again; the button moves to the next player still in
-    // the game from the second hand on.
-    seats.startRound(false);
-    if (G.hand > 1) G.button = stepFrom(G.button, (id) => st(id) !== 'out');
-    const live = seats.remaining;
-    G.handStart = Object.assign({}, G.stacks);
-
-    G.board = []; G.reveal = null; G.hole = {};
-    G.acted = {}; G.lastAction = {};
-    G.order.forEach(id => { G.committed[id] = 0; G.bet[id] = 0; });
-    G.deck = rng.shuffle(R.deck());
-    live.forEach(id => { G.hole[id] = [G.deck.pop(), G.deck.pop()]; });
-
-    /* Heads-up reverses the blinds: the button IS the small blind and acts first
-     * before the flop, then last after it. Special-casing only who POSTS lets the
-     * general "first to act is after the big blind / after the button" rules below
-     * produce the right answer for two players without a second code path. */
-    const dealerId = G.button;
-    let sbId, bbId;
-    if (live.length === 2) {
-      sbId = dealerId;
-      bbId = stepFrom(dealerId, (id) => st(id) !== 'out');
-    } else {
-      sbId = stepFrom(dealerId, (id) => st(id) !== 'out');
-      bbId = stepFrom(sbId, (id) => st(id) !== 'out');
-    }
-    post(sbId, G.sb);
-    post(bbId, G.bb);
-    G.blindIds = { sb: sbId, bb: bbId };
-    G.betToMatch = Math.max(G.bet[sbId] || 0, G.bet[bbId] || 0);
-    G.minRaise = G.bb;
-    G.street = 'preflop';
-    G.phase = 'betting';
-    G.banner = G.names[dealerId] + ' deals';
-
-    dealHoles();
-
-    // The blinds are posted, not acted: the big blind still gets their option.
-    const first = stepFrom(bbId, (id) => st(id) === 'active');
-    if (!first || canAct().length < 2) {
-      // Both blinds all-in, or everyone but one is: there is nothing to bet for.
-      G.toAct = null;
-      runItOut();
-      return;
-    }
-    setToAct(first);
-  }
-
-  function dealHoles() {
-    inHand().forEach(id => {
-      if (id === MY) { myHole = G.hole[id].slice(); myHoleHand = G.hand; }
-      else Table.sendTo(id, { t: 'hole', hand: G.hand, cards: G.hole[id] });
-    });
-  }
-
-  function setToAct(id) {
-    G.toAct = id;
-    // FR.host's turn guard reads seats.current, so the two must never disagree —
-    // if they did, every intent would be refused and the hand would sit forever.
-    seats.moveTo(id);
-  }
-
-  /* ------------------------------------------------------------- betting --- */
-
-  const needToCall = (id) => Math.max(0, G.betToMatch - (G.bet[id] || 0));
-  const maxTo = (id) => (G.bet[id] || 0) + (G.stacks[id] || 0);
-  const canCheck = (id) => needToCall(id) === 0;
-  const canCall = (id) => needToCall(id) > 0 && (G.stacks[id] || 0) > 0;
-  const canRaise = (id) => maxTo(id) > G.betToMatch && (G.stacks[id] || 0) > 0;
-  const minRaiseTo = (id) => Math.min(maxTo(id), G.betToMatch + G.minRaise);
-
-  /**
-   * The raise sizes the phone offers and the fuzzer enumerates.
-   *
-   * A slider cannot be enumerated, and an intent the harness cannot enumerate is
-   * an intent nothing ever tests. Four sizes are also simply better on a phone
-   * than a slider nobody can place accurately with a thumb: the minimum, half the
-   * pot, the pot, and everything.
-   */
-  function raiseOptions(id) {
-    if (!canRaise(id)) return [];
-    const lo = minRaiseTo(id), hi = maxTo(id);
-    const pot = potTotal();
-    const wants = [lo, G.betToMatch + Math.round(pot / 2), G.betToMatch + pot, hi];
-    const out = [];
-    wants.forEach(v => {
-      const to = Math.round(v);
-      if (to >= lo && to <= hi && out.indexOf(to) === -1) out.push(to);
-    });
-    return out.sort((a, b) => a - b);
-  }
-
-  function raiseSizeOk(id, rawTo) {
-    const to = Math.round(Number(rawTo));
-    return isFinite(to) && to >= minRaiseTo(id) && to <= maxTo(id) && to > (G.bet[id] || 0);
-  }
-
-  function doCheck(id) { G.acted[id] = true; G.lastAction[id] = 'check'; advance(id); }
-
-  function doCall(id) {
-    const need = needToCall(id);
-    const paid = post(id, need);
-    G.acted[id] = true;
-    G.lastAction[id] = paid < need ? 'all in' : 'call';
-    advance(id);
-  }
-
-  function doFold(id) {
-    seats.setStatus(id, 'folded');
-    G.acted[id] = true;
-    G.lastAction[id] = 'fold';
-    advance(id);
-  }
-
-  function doRaise(id, rawTo) {
-    const to = Math.round(Number(rawTo));
-    // Never trust the wire: a raise outside the legal window is ignored rather
-    // than clamped, so a malformed message can't move chips to a size nobody
-    // chose. Every size the UI offers is inside it.
-    if (!isFinite(to) || to < minRaiseTo(id) || to > maxTo(id)) return;
-    const add = to - (G.bet[id] || 0);
-    if (add <= 0) return;
-    const raiseBy = to - G.betToMatch;
-    post(id, add);
-    if (raiseBy > 0) G.minRaise = Math.max(G.minRaise, raiseBy);
-    G.betToMatch = Math.max(G.betToMatch, to);
-    // A raise reopens the betting: everyone still in has to answer it.
-    G.acted = {};
-    G.acted[id] = true;
-    G.lastAction[id] = (G.stacks[id] === 0) ? 'all in' : 'raise';
-    advance(id);
-  }
-
-  /** Has everyone who can still act both acted and matched the bet? */
-  function roundDone() {
-    const act = canAct();
-    if (!act.length) return true;
-    for (let i = 0; i < act.length; i++) {
-      const id = act[i];
-      if (!G.acted[id]) return false;
-      if ((G.bet[id] || 0) !== G.betToMatch) return false;
-    }
-    return true;
-  }
-
-  function advance(pivot) {
-    const live = inHand();
-    if (live.length <= 1) return endHand(live[0]);
-    if (roundDone()) return nextStreet();
-    const nxt = stepFrom(pivot || G.toAct, (id) => st(id) === 'active');
-    if (!nxt) return nextStreet();
-    setToAct(nxt);
-  }
-
-  const STREETS = ['preflop', 'flop', 'turn', 'river'];
-
-  /** Burn one and turn the next street's cards. */
-  function dealStreet(name) {
-    G.street = name;
-    G.deck.pop();                                  // the burn card, as at a real table
-    const n = name === 'flop' ? 3 : 1;
-    for (let i = 0; i < n; i++) G.board.push(G.deck.pop());
-    G.banner = name === 'flop' ? 'The flop' : name === 'turn' ? 'The turn' : 'The river';
-  }
-
-  function sweep() {
-    G.order.forEach(id => { G.bet[id] = 0; });
-    G.betToMatch = 0;
-    G.minRaise = G.bb;
-    G.acted = {};
-    G.lastAction = {};
-  }
-
-  function nextStreet() {
-    sweep();
-    if (G.street === 'river') return showdown();
-    const next = STREETS[STREETS.indexOf(G.street) + 1];
-    G.toAct = null;
-    dealStreet(next);
-    if (inHand().length <= 1) return endHand(inHand()[0]);
-    if (canAct().length < 2) return runItOut();
-    // A held beat so the room sees the card land before anyone can act on it.
-    table.hold(STREET_MS, function () {
-      const first = stepFrom(G.button, (id) => st(id) === 'active');
-      if (!first) return nextStreet();
-      G.phase = 'betting';
-      setToAct(first);
-    });
-  }
-
-  /**
-   * Everyone left is all-in: there is nothing to decide, so deal the rest of the
-   * board a beat at a time and show down. A sequence keeps the table frozen
-   * throughout, which is what makes the run-out watchable instead of instant.
-   */
-  function runItOut() {
-    const steps = [];
-    let s = G.street;
-    while (s !== 'river') {
-      s = STREETS[STREETS.indexOf(s) + 1];
-      steps.push((function (name) { return function () { dealStreet(name); }; })(s));
-    }
-    G.toAct = null;
-    if (!steps.length) return showdown();
-    table.sequence(STREET_MS, steps, showdown);
-  }
-
-  /* ----------------------------------------------------------- the money --- */
-
-  /**
-   * The chips have moved out of the pot and into somebody's stack, so stop
-   * counting them in both places.
-   *
-   * Without this the table's chips were briefly wrong by exactly the size of the
-   * pot: the winnings were added to a stack while `committed` still held the same
-   * chips, so for the length of a showdown the room owned more money than it had
-   * started with. Nothing visible went wrong, which is how it would have shipped.
-   * `lastPot` keeps the NUMBER for the screen to show while it is being won.
-   */
-  function settle() {
-    G.lastPot = potTotal();
-    G.order.forEach(id => { G.committed[id] = 0; G.bet[id] = 0; });
-  }
-
-  /** Who committed what, and whether they can still win it. */
-  function potPlayers() {
-    return G.order.map(id => ({
-      id: id,
-      committed: G.committed[id] || 0,
-      folded: st(id) !== 'active' && st(id) !== 'allin'
-    }));
-  }
-
-  function showdown() {
-    const live = inHand();
-    if (live.length <= 1) return endHand(live[0]);
-
-    const scores = {};
-    live.forEach(id => { scores[id] = R.evaluate(G.hole[id].concat(G.board)); });
-    const pots = R.buildPots(potPlayers());
-    const award = R.awardPots(pots, scores, orderFromDealer());
-    Object.keys(award.won).forEach(id => { G.stacks[id] = (G.stacks[id] || 0) + award.won[id]; });
-    settle();
-
-    // Cards are SHOWN at a showdown — this is the one moment they become public,
-    // and it goes out on the broadcast so the television can turn them over.
-    /* Two cards each and the name of the hand. The five cards that MADE each hand
-     * are not sent: nothing draws them, and an unused field carrying hole cards is
-     * one more place a card can escape from for no benefit at all. */
-    const reveal = { hole: {}, hands: {}, won: award.won,
-                     pots: pots.map(p => ({ amount: p.amount, eligible: p.eligible.slice() })),
-                     detail: award.detail, uncontested: false };
-    live.forEach(id => {
-      reveal.hole[id] = G.hole[id].slice();
-      reveal.hands[id] = scores[id].name;
-    });
-    G.reveal = reveal;
-
-    const top = award.detail.length ? award.detail[award.detail.length - 1] : null;
-    const winners = Object.keys(award.won);
-    G.banner = winners.length === 1
-      ? G.names[winners[0]] + ' wins ' + award.won[winners[0]] + ' with ' + reveal.hands[winners[0]]
-      : winners.map(id => G.names[id]).join(' and ') + ' split the pot';
-    if (top && winners.length > 1) G.banner += ' — ' + top.name;
-
-    G.phase = 'showdown';
-    table.hold(SHOWDOWN_MS, endOfHand);
-  }
-
-  /** Everyone else folded: the pot is taken without showing a card. */
-  function endHand(winnerId) {
-    const pot = potTotal();
-    G.stacks[winnerId] = (G.stacks[winnerId] || 0) + pot;
-    settle();
-    // No reveal: a hand that wins uncontested is mucked, at a real table and here.
-    G.reveal = { hole: {}, hands: {}, won: {}, pots: [], detail: [], uncontested: true };
-    G.reveal.won[winnerId] = pot;
-    G.banner = G.names[winnerId] + ' wins ' + pot + ' — everyone folded';
-    G.phase = 'showdown';
-    table.hold(FOLDED_WIN_MS, endOfHand);
-  }
-
-  function endOfHand() {
-    // Busting out is permanent, and the order of it is the finishing order. The
-    // shorter stack busts first when two go down together, which is the rule a
-    // real table uses and the only way a tie in elimination ranks consistently.
-    // Judged on the stacks the hand STARTED with: this used to sort on `committed`,
-    // which settle() has already zeroed by now, so every tie went by seat order.
-    const busted = G.order.filter(id => st(id) !== 'out' && (G.stacks[id] || 0) <= 0);
-    busted.sort((a, b) => (G.handStart[a] || 0) - (G.handStart[b] || 0));
-    busted.forEach(id => {
-      G.lastAction[id] = 'out';
-      seats.eliminate(id);
-    });
-    G.order.forEach(id => { G.committed[id] = 0; G.bet[id] = 0; });
-
-    if (seats.remaining.length <= 1) return finish();
-    G.phase = 'handEnd';
-    G.toAct = null;
-  }
-
-  /** 1st, 2nd, 3rd, 4th — "out 2th" is the sort of thing a results screen shows
-   *  to a whole room for a full minute. */
-  function ordinal(n) {
-    const rem100 = n % 100;
-    if (rem100 >= 11 && rem100 <= 13) return n + 'th';
-    return n + (['th', 'st', 'nd', 'rd'][n % 10] || 'th');
-  }
-
-  function finish() {
-    G.phase = 'gameOver';
-    timers.cancelAll();
-    if (table) table.stop();
-    const champ = seats.remaining[0] || null;
-    const r = FR.standings.byElimination(seats, {
-      detail: (id, place) => place === 1 ? 'took the table' : (ordinal(place) + ' out of ' + seats.all.length)
-    });
-    Table.endGame({
-      title: champ ? (G.names[champ] + ' takes it all') : 'Game over',
-      winnerId: r.winnerId,
-      standings: r.standings.map(row => ({
-        playerId: row.playerId,
-        score: G.stacks[row.playerId] || 0,
-        detail: row.detail
-      }))
-    });
-  }
-
-  /* ---------------------------------------------------------- the wiring --- */
-
-  function publicState() {
-    const status = {};
-    G.order.forEach(id => { status[id] = st(id); });
-    const bets = {};
-    G.order.forEach(id => { bets[id] = G.bet[id] || 0; });
-    return {
-      phase: G.phase, street: G.street, hand: G.hand,
-      sb: G.sb, bb: G.bb, level: G.level + 1, levels: LEVELS.length,
-      order: G.order.slice(), names: G.names, emojis: G.emojis,
-      stacks: Object.assign({}, G.stacks), bet: bets, status: status,
-      committed: Object.assign({}, G.committed),
-      board: G.board.slice(),
-      /* While a pot is being awarded there is nothing in the middle any more —
-       * it is already in somebody's stack — but the room is looking at the number
-       * it just won, so show that. */
-      pot: (G.phase === 'showdown' || G.phase === 'handEnd') ? (G.lastPot || 0) : potTotal(),
-      /* What is already swept in, so the TV can show the pot and the chips still
-       * sitting in front of people without counting the same chip twice. */
-      collected: potTotal() - sum(bets),
-      betToMatch: G.betToMatch, minRaise: G.minRaise,
-      toAct: G.toAct, dealer: G.button, blinds: G.blindIds || null,
-      lastAction: Object.assign({}, G.lastAction),
-      banner: G.banner, reveal: G.reveal,
-      startChips: G.startChips,
-      screen: screensNow()
-    };
-  }
-
-  /** Shared screens attached right now, as only the host's shell knows. */
-  function screensNow() {
-    return typeof Table.screens === 'number' ? Table.screens : 0;
-  }
-
-  function publish() {
-    const s = publicState();
-    Table.broadcast({ t: 'state', s });
-    view = s;
-    render();
-  }
-
-  if (Table.isHost) {
-    Table.onStart(players => {
-      initGame(players);
-      table = buildTable();
-      startHand();
-      publish();
-    });
-    Table.onMessage((from, msg) => { if (table) table.handle(from, msg); });
-    // A TV switched on or off mid-game: every phone re-lays itself on the next state.
-    // Publishing is safe at any moment, held frame or not — it changes nothing.
-    if (Table.onScreensChange) Table.onScreensChange(() => { if (G) publish(); });
-  } else {
-    Table.onStart(() => { view = null; render(); });
-    Table.onMessage((_from, msg) => {
-      if (!msg) return;
-      if (msg.t === 'state') { view = msg.s; render(); }
-      // The ONLY place a hole card ever arrives. Its own message type, so no
-      // public handler can ever be the thing that stores it.
-      else if (msg.t === 'hole') { myHole = msg.cards || []; myHoleHand = msg.hand || 0; render(); }
-    });
-  }
-
-  function buildTable() {
-    return FR.host({
-      state: G, seats: seats, timers: timers, hostId: MY,
-      phase: () => G.phase,
-      publish: publish,
-      /* Order matters here. `legalMoves` lists these in declaration order, and the
-       * screen harness drives a game by taking the FIRST legal move — so with
-       * check and call in front, a headless run plays hands to a showdown and the
-       * television gets exercised through every street. Put fold first and every
-       * hand would end before the flop, from a run that looked perfectly green. */
-      intents: {
-        check: { phase: 'betting', turn: true,
-                 when: (ctx) => canCheck(ctx.from),
-                 run: (ctx) => doCheck(ctx.from) },
-        call:  { phase: 'betting', turn: true,
-                 when: (ctx) => canCall(ctx.from),
-                 run: (ctx) => doCall(ctx.from) },
-        // The size is part of the guard. A raise outside the legal window used to be
-        // ACCEPTED and then quietly ignored inside doRaise — the host took the intent,
-        // nothing happened, and no check could tell a button that does nothing from one
-        // that works. Refused, it is visible: to the fuzzer, and to FR.host's log.
-        raise: { phase: 'betting', turn: true,
-                 when: (ctx) => canRaise(ctx.from) && raiseSizeOk(ctx.from, ctx.msg && ctx.msg.to),
-                 options: (ctx) => raiseOptions(ctx.from).map(to => ({ to: to })),
-                 run: (ctx) => doRaise(ctx.from, ctx.msg.to) },
-        fold:  { phase: 'betting', turn: true,
-                 run: (ctx) => doFold(ctx.from) },
-        next:  { host: true, phase: 'handEnd', run: () => startHand() },
-      }
-    });
-  }
+  // ---------- rules: HOLDEM_CORE, below — pure, so harness/explore.mjs walks every state ----------
+  // The shell runs the core: it routes intents, arms the beats the core declares,
+  // sends each phone its own hole cards (privateView) BEFORE the public state, and
+  // ends the game when the core says it's over. A TV switched on or off mid-game
+  // goes through the core's onScreensChange, so every phone re-lays itself at once.
+  FR.mountGame(HOLDEM_CORE, Table, {
+    onWaiting: () => { view = null; priv = null; render(); },
+    onState: (pub, p) => { view = pub; priv = p; render(); }
+  });
 
   /* --------------------------------------------------------------- phone --- */
 
@@ -651,7 +147,7 @@ function createGame(Table, root) {
     const v = view;
     const tv = !!v.screen;
     const me = { stack: v.stacks[MY] || 0, bet: v.bet[MY] || 0, status: v.status[MY] || 'out' };
-    const mine = myHoleHand === v.hand ? myHole : [];
+    const mine = priv && priv.hand === v.hand && Array.isArray(priv.cards) ? priv.cards : [];
     const folded = me.status === 'folded';
     const out = me.status === 'out';
     const myTurn = v.toAct === MY && v.phase === 'betting';
@@ -789,3 +285,531 @@ function createGame(Table, root) {
 
   render();
 }
+
+/* ====================================================================== *
+ * HOLD'EM — the rules, as a pure core.
+ *
+ * Every function below takes plain data and returns plain data: no Table, no DOM,
+ * no clock. The shuffle is a seeded stream carried IN the state (`rng`), the deck is
+ * an array in the state, and the seats are FR.pure.seats — so a state is everything,
+ * and the same state and event always give the same next state. That is what lets
+ * harness/explore.mjs walk every betting line a table can take.
+ *
+ * FR.pure.seats is a close fit for poker's THREE kinds of not-playing: 'folded' and
+ * 'allin' are temporary and cleared when the next hand starts, while busting out is
+ * permanent — and the order players bust IS the finishing order, which is exactly
+ * what FR.standings.byElimination wants at the end.
+ *
+ * Holds are declared, not scheduled. A beat with the table frozen, so the room SEES a
+ * card land or a pot won before anything else can happen:
+ *   pending 'street'  a new street just landed; after STREET_MS the betting opens.
+ *   pending 'runout'  everyone left is all in; a street a beat until the river, then
+ *                     the showdown.
+ *   phase 'showdown'  the pot is being won; after the beat, the next hand can be dealt.
+ * `frozen` refuses every tap meanwhile, so a dramatic pause can't be raced.
+ * ====================================================================== */
+
+var HOLDEM_START_STACK = 500;
+/* Small/big blind by level. The last level is bigger than any possible stack,
+ * so the tournament cannot outlive it. */
+var HOLDEM_LEVELS = [[5, 10], [10, 20], [20, 40], [40, 80], [75, 150],
+                     [150, 300], [300, 600], [600, 1200], [1500, 3000]];
+var HOLDEM_HANDS_PER_LEVEL = 5;
+var HOLDEM_STREET_MS = 850;
+var HOLDEM_SHOWDOWN_MS = 3200;
+var HOLDEM_FOLDED_WIN_MS = 1700;
+var HOLDEM_STREETS = ['preflop', 'flop', 'turn', 'river'];
+
+var HOLDEM_CORE = (function () {
+  var P = FR.pure.seats;
+  var R = HOLDEM_RULES;
+
+  function st(s, id) { return P.status(s.seats, id); }
+  /** Still in this hand — able to act, or all-in and waiting on the cards. */
+  function inHand(s) { return s.order.filter(function (id) { return st(s, id) === 'active' || st(s, id) === 'allin'; }); }
+  /** Able to act: has chips, hasn't folded, isn't all-in. */
+  function canAct(s) { return P.active(s.seats); }
+  function sum(obj) { return Object.keys(obj).reduce(function (n, k) { return n + (obj[k] || 0); }, 0); }
+  function potTotal(s) { return sum(s.committed); }
+  function notOut(s) { return function (id) { return st(s, id) !== 'out'; }; }
+  function isActive(s) { return function (id) { return st(s, id) === 'active'; }; }
+
+  /** The first seat after `id` (exclusive) that passes `pred`, or null. */
+  function stepFrom(s, id, pred) {
+    var n = s.order.length, at = s.order.indexOf(id);
+    if (at < 0) return null;
+    for (var k = 1; k <= n; k++) {
+      var c = s.order[(at + k) % n];
+      if (pred(c)) return c;
+    }
+    return null;
+  }
+  /** Betting order from the dealer's left — who gets an odd chip in a split. */
+  function orderFromDealer(s) {
+    var at = Math.max(0, s.order.indexOf(s.button)), out = [];
+    for (var k = 1; k <= s.order.length; k++) out.push(s.order[(at + k) % s.order.length]);
+    return out;
+  }
+
+  /* -------------------------------------------------------------- a hand --- */
+
+  function post(s, id, amount) {
+    var amt = Math.max(0, Math.min(amount, s.stacks[id]));
+    s.stacks[id] -= amt;
+    s.bet[id] = (s.bet[id] || 0) + amt;
+    s.committed[id] = (s.committed[id] || 0) + amt;
+    if (s.stacks[id] === 0) s.seats = P.setStatus(s.seats, id, 'allin');
+    return amt;
+  }
+
+  function setToAct(s, id) {
+    s.toAct = id;
+    // The turn guard reads the seats' current player, so the two must never disagree —
+    // if they did, every intent would be refused and the hand would sit forever.
+    s.seats = P.moveTo(s.seats, id);
+  }
+
+  function startHand(s) {
+    s.hand++;
+    s.level = Math.min(HOLDEM_LEVELS.length - 1, Math.floor((s.hand - 1) / HOLDEM_HANDS_PER_LEVEL));
+    s.sb = HOLDEM_LEVELS[s.level][0];
+    s.bb = HOLDEM_LEVELS[s.level][1];
+
+    // Everyone not busted is live again; the button moves to the next player still in
+    // the game from the second hand on. Kept in `button` rather than read from the
+    // seats' dealer, which is an index stepped by one each hand: after a bust that
+    // index can land on the same live player twice, who then deals twice while the two
+    // seats after them pay the blinds twice running.
+    s.seats = P.startRound(s.seats, false);
+    if (s.hand > 1) s.button = stepFrom(s, s.button, notOut(s));
+    var live = P.remaining(s.seats);
+    s.handStart = Object.assign({}, s.stacks);
+
+    s.board = []; s.reveal = null; s.hole = {};
+    s.acted = {}; s.lastAction = {};
+    s.order.forEach(function (id) { s.committed[id] = 0; s.bet[id] = 0; });
+    // Shuffle a full 52, then keep only the cards this hand can reach — two each, three
+    // burns and five on the board, dealt off the top with pop(). The rest of the deck
+    // never leaves the box, and a state that doesn't carry it is a third the size.
+    var rng = FR.rng(s.rng);
+    s.deck = rng.shuffle(R.deck()).slice(-(2 * live.length + 8));
+    s.rng = rng.state();
+    live.forEach(function (id) { s.hole[id] = [s.deck.pop(), s.deck.pop()]; });
+
+    /* Heads-up reverses the blinds: the button IS the small blind and acts first
+     * before the flop, then last after it. Special-casing only who POSTS lets the
+     * general "first to act is after the big blind / after the button" rules below
+     * produce the right answer for two players without a second code path. */
+    var dealerId = s.button, sbId, bbId;
+    if (live.length === 2) {
+      sbId = dealerId;
+      bbId = stepFrom(s, dealerId, notOut(s));
+    } else {
+      sbId = stepFrom(s, dealerId, notOut(s));
+      bbId = stepFrom(s, sbId, notOut(s));
+    }
+    post(s, sbId, s.sb);
+    post(s, bbId, s.bb);
+    s.blindIds = { sb: sbId, bb: bbId };
+    s.betToMatch = Math.max(s.bet[sbId] || 0, s.bet[bbId] || 0);
+    s.minRaise = s.bb;
+    s.street = 'preflop';
+    s.phase = 'betting';
+    s.pending = null;
+    s.banner = s.names[dealerId] + ' deals';
+
+    // The blinds are posted, not acted: the big blind still gets their option.
+    var first = stepFrom(s, bbId, isActive(s));
+    if (!first || canAct(s).length < 2) {
+      // Both blinds all-in, or everyone but one is: there is nothing to bet for.
+      s.toAct = null;
+      return runItOut(s);
+    }
+    setToAct(s, first);
+    return s;
+  }
+
+  /* ------------------------------------------------------------- betting --- */
+
+  function needToCall(s, id) { return Math.max(0, s.betToMatch - (s.bet[id] || 0)); }
+  function maxTo(s, id) { return (s.bet[id] || 0) + (s.stacks[id] || 0); }
+  function canCheck(s, id) { return needToCall(s, id) === 0; }
+  function canCall(s, id) { return needToCall(s, id) > 0 && (s.stacks[id] || 0) > 0; }
+  function canRaise(s, id) { return maxTo(s, id) > s.betToMatch && (s.stacks[id] || 0) > 0; }
+  function minRaiseTo(s, id) { return Math.min(maxTo(s, id), s.betToMatch + s.minRaise); }
+
+  /**
+   * The raise sizes the phone offers and the explorer enumerates.
+   *
+   * A slider cannot be enumerated, and an intent the harness cannot enumerate is
+   * an intent nothing ever tests. Four sizes are also simply better on a phone
+   * than a slider nobody can place accurately with a thumb: the minimum, half the
+   * pot, the pot, and everything.
+   */
+  function raiseOptions(s, id) {
+    if (!canRaise(s, id)) return [];
+    var lo = minRaiseTo(s, id), hi = maxTo(s, id), pot = potTotal(s);
+    var wants = [lo, s.betToMatch + Math.round(pot / 2), s.betToMatch + pot, hi];
+    var out = [];
+    wants.forEach(function (v) {
+      var to = Math.round(v);
+      if (to >= lo && to <= hi && out.indexOf(to) === -1) out.push(to);
+    });
+    return out.sort(function (a, b) { return a - b; });
+  }
+
+  function raiseSizeOk(s, id, rawTo) {
+    var to = Math.round(Number(rawTo));
+    return isFinite(to) && to >= minRaiseTo(s, id) && to <= maxTo(s, id) && to > (s.bet[id] || 0);
+  }
+
+  function doCheck(s, id) { s.acted[id] = true; s.lastAction[id] = 'check'; return advance(s, id); }
+
+  function doCall(s, id) {
+    var need = needToCall(s, id);
+    var paid = post(s, id, need);
+    s.acted[id] = true;
+    s.lastAction[id] = paid < need ? 'all in' : 'call';
+    return advance(s, id);
+  }
+
+  function doFold(s, id) {
+    s.seats = P.setStatus(s.seats, id, 'folded');
+    s.acted[id] = true;
+    s.lastAction[id] = 'fold';
+    return advance(s, id);
+  }
+
+  function doRaise(s, id, rawTo) {
+    // The size was checked by the intent's `when`: a raise outside the legal window is
+    // REFUSED, never clamped and never quietly ignored here, so a malformed message
+    // can't move chips to a size nobody chose and no button can do nothing.
+    var to = Math.round(Number(rawTo));
+    var add = to - (s.bet[id] || 0);
+    var raiseBy = to - s.betToMatch;
+    post(s, id, add);
+    if (raiseBy > 0) s.minRaise = Math.max(s.minRaise, raiseBy);
+    s.betToMatch = Math.max(s.betToMatch, to);
+    // A raise reopens the betting: everyone still in has to answer it.
+    s.acted = {};
+    s.acted[id] = true;
+    s.lastAction[id] = (s.stacks[id] === 0) ? 'all in' : 'raise';
+    return advance(s, id);
+  }
+
+  /** Has everyone who can still act both acted and matched the bet? */
+  function roundDone(s) {
+    var act = canAct(s);
+    for (var i = 0; i < act.length; i++) {
+      var id = act[i];
+      if (!s.acted[id]) return false;
+      if ((s.bet[id] || 0) !== s.betToMatch) return false;
+    }
+    return true;
+  }
+
+  function advance(s, pivot) {
+    var live = inHand(s);
+    if (live.length <= 1) return endHand(s, live[0]);
+    if (roundDone(s)) return nextStreet(s);
+    var nxt = stepFrom(s, pivot || s.toAct, isActive(s));
+    if (!nxt) return nextStreet(s);
+    setToAct(s, nxt);
+    return s;
+  }
+
+  /** Burn one and turn the next street's cards. */
+  function dealStreet(s, name) {
+    s.street = name;
+    s.deck.pop();                                  // the burn card, as at a real table
+    var n = name === 'flop' ? 3 : 1;
+    for (var i = 0; i < n; i++) s.board.push(s.deck.pop());
+    s.banner = name === 'flop' ? 'The flop' : name === 'turn' ? 'The turn' : 'The river';
+  }
+
+  function sweep(s) {
+    s.order.forEach(function (id) { s.bet[id] = 0; });
+    s.betToMatch = 0;
+    s.minRaise = s.bb;
+    s.acted = {};
+    s.lastAction = {};
+  }
+
+  function nextStreet(s) {
+    sweep(s);
+    if (s.street === 'river') return showdown(s);
+    var next = HOLDEM_STREETS[HOLDEM_STREETS.indexOf(s.street) + 1];
+    s.toAct = null;
+    dealStreet(s, next);
+    if (inHand(s).length <= 1) return endHand(s, inHand(s)[0]);
+    if (canAct(s).length < 2) return runItOut(s);
+    // A held beat so the room sees the card land before anyone can act on it.
+    s.pending = 'street';
+    return s;
+  }
+
+  /** The 'street' beat is over: open the betting on the street that just landed. */
+  function openStreet(s) {
+    s.pending = null;
+    var first = stepFrom(s, s.button, isActive(s));
+    if (!first) return nextStreet(s);
+    s.phase = 'betting';
+    setToAct(s, first);
+    return s;
+  }
+
+  /**
+   * Everyone left is all-in: there is nothing to decide, so deal the rest of the
+   * board a beat at a time and show down. The first street lands at once; each
+   * 'runout' beat turns the next, and the beat after the river shows down. The table
+   * is frozen throughout, which is what makes the run-out watchable instead of instant.
+   */
+  function runItOut(s) {
+    s.toAct = null;
+    if (s.street === 'river') { s.pending = null; return showdown(s); }
+    dealStreet(s, HOLDEM_STREETS[HOLDEM_STREETS.indexOf(s.street) + 1]);
+    s.pending = 'runout';
+    return s;
+  }
+
+  function runoutBeat(s) {
+    if (s.street !== 'river') {
+      dealStreet(s, HOLDEM_STREETS[HOLDEM_STREETS.indexOf(s.street) + 1]);
+      return s;
+    }
+    s.pending = null;
+    return showdown(s);
+  }
+
+  /* ----------------------------------------------------------- the money --- */
+
+  /**
+   * The chips have moved out of the pot and into somebody's stack, so stop
+   * counting them in both places.
+   *
+   * Without this the table's chips were briefly wrong by exactly the size of the
+   * pot: the winnings were added to a stack while `committed` still held the same
+   * chips, so for the length of a showdown the room owned more money than it had
+   * started with. Nothing visible went wrong, which is how it would have shipped.
+   * `lastPot` keeps the NUMBER for the screen to show while it is being won.
+   */
+  function settle(s) {
+    s.lastPot = potTotal(s);
+    s.order.forEach(function (id) { s.committed[id] = 0; s.bet[id] = 0; });
+  }
+
+  /** Who committed what, and whether they can still win it. */
+  function potPlayers(s) {
+    return s.order.map(function (id) {
+      return { id: id, committed: s.committed[id] || 0,
+               folded: st(s, id) !== 'active' && st(s, id) !== 'allin' };
+    });
+  }
+
+  function showdown(s) {
+    var live = inHand(s);
+    if (live.length <= 1) return endHand(s, live[0]);
+
+    var scores = {};
+    live.forEach(function (id) { scores[id] = R.evaluate(s.hole[id].concat(s.board)); });
+    var pots = R.buildPots(potPlayers(s));
+    var award = R.awardPots(pots, scores, orderFromDealer(s));
+    Object.keys(award.won).forEach(function (id) { s.stacks[id] = (s.stacks[id] || 0) + award.won[id]; });
+    settle(s);
+
+    // Cards are SHOWN at a showdown — this is the one moment they become public, and
+    // it goes out on the broadcast so the television can turn them over. Two cards
+    // each and the name of the hand. The five cards that MADE each hand are not sent:
+    // nothing draws them, and an unused field carrying hole cards is one more place a
+    // card can escape from for no benefit at all.
+    var reveal = { hole: {}, hands: {}, won: award.won,
+                   pots: pots.map(function (p) { return { amount: p.amount, eligible: p.eligible.slice() }; }),
+                   detail: award.detail, uncontested: false };
+    live.forEach(function (id) {
+      reveal.hole[id] = s.hole[id].slice();
+      reveal.hands[id] = scores[id].name;
+    });
+    s.reveal = reveal;
+
+    var top = award.detail.length ? award.detail[award.detail.length - 1] : null;
+    var winners = Object.keys(award.won);
+    s.banner = winners.length === 1
+      ? s.names[winners[0]] + ' wins ' + award.won[winners[0]] + ' with ' + reveal.hands[winners[0]]
+      : winners.map(function (id) { return s.names[id]; }).join(' and ') + ' split the pot';
+    if (top && winners.length > 1) s.banner += ' — ' + top.name;
+
+    s.phase = 'showdown';
+    s.toAct = null;
+    return s;
+  }
+
+  /** Everyone else folded: the pot is taken without showing a card. */
+  function endHand(s, winnerId) {
+    var pot = potTotal(s);
+    s.stacks[winnerId] = (s.stacks[winnerId] || 0) + pot;
+    settle(s);
+    // No reveal: a hand that wins uncontested is mucked, at a real table and here.
+    s.reveal = { hole: {}, hands: {}, won: {}, pots: [], detail: [], uncontested: true };
+    s.reveal.won[winnerId] = pot;
+    s.banner = s.names[winnerId] + ' wins ' + pot + ' — everyone folded';
+    s.phase = 'showdown';
+    s.pending = null;
+    s.toAct = null;
+    return s;
+  }
+
+  function endOfHand(s) {
+    // Busting out is permanent, and the order of it is the finishing order. The
+    // shorter stack busts first when two go down together, which is the rule a
+    // real table uses and the only way a tie in elimination ranks consistently.
+    // Judged on the stacks the hand STARTED with: this used to sort on `committed`,
+    // which settle() has already zeroed by now, so every tie went by seat order.
+    var busted = s.order.filter(function (id) { return st(s, id) !== 'out' && (s.stacks[id] || 0) <= 0; });
+    busted.sort(function (a, b) { return (s.handStart[a] || 0) - (s.handStart[b] || 0); });
+    busted.forEach(function (id) {
+      s.lastAction[id] = 'out';
+      s.seats = P.eliminate(s.seats, id);
+    });
+    s.order.forEach(function (id) { s.committed[id] = 0; s.bet[id] = 0; });
+    s.toAct = null;
+    s.phase = P.remaining(s.seats).length <= 1 ? 'gameOver' : 'handEnd';
+    return s;
+  }
+
+  /** 1st, 2nd, 3rd, 4th — "out 2th" is the sort of thing a results screen shows
+   *  to a whole room for a full minute. */
+  function ordinal(n) {
+    var rem100 = n % 100;
+    if (rem100 >= 11 && rem100 <= 13) return n + 'th';
+    return n + (['th', 'st', 'nd', 'rd'][n % 10] || 'th');
+  }
+
+  return FR.defineGame({
+    id: 'holdem',
+
+    init: function (players, seed, meta) {
+      var ids = players.map(function (p) { return p.id; });
+      var s = {
+        order: ids, names: {}, emojis: {},
+        stacks: {}, committed: {}, bet: {}, acted: {}, lastAction: {},
+        hole: {}, board: [], deck: [],
+        hand: 0, level: 0, sb: HOLDEM_LEVELS[0][0], bb: HOLDEM_LEVELS[0][1],
+        betToMatch: 0, minRaise: 0, toAct: null,
+        phase: 'handEnd', street: 'preflop', banner: '', reveal: null, pending: null,
+        startChips: HOLDEM_START_STACK * ids.length, lastPot: 0,
+        button: ids[0], blindIds: null,
+        handStart: {},          // stacks as each hand began — who busts first when two go at once
+        seats: P.init(ids),
+        rng: seed >>> 0,
+        // Only the host's shell knows whether a TV is attached; null (an old shell) is "no TV".
+        screens: typeof meta.screens === 'number' ? meta.screens : 0
+      };
+      players.forEach(function (p) {
+        s.names[p.id] = p.name; s.emojis[p.id] = p.emoji;
+        s.stacks[p.id] = HOLDEM_START_STACK; s.committed[p.id] = 0; s.bet[p.id] = 0;
+      });
+      return startHand(s);
+    },
+
+    phase: function (s) { return s.phase; },
+    seats: function (s) { return s.seats; },
+    // A street landing, a run-out, a pot being won: nobody can act until the beat ends.
+    frozen: function (s) { return s.pending !== null || s.phase === 'showdown'; },
+
+    /* Order matters here. `legalMoves` lists these in declaration order, and the
+     * screen harness drives a game by taking the FIRST legal move — so with check and
+     * call in front, a headless run plays hands to a showdown and the television gets
+     * exercised through every street. Put fold first and every hand would end before
+     * the flop, from a run that looked perfectly green. */
+    intents: {
+      check: { phase: 'betting', turn: true,
+               when: function (ctx) { return canCheck(ctx.state, ctx.from); },
+               step: function (ctx) { return doCheck(ctx.state, ctx.from); } },
+      call:  { phase: 'betting', turn: true,
+               when: function (ctx) { return canCall(ctx.state, ctx.from); },
+               step: function (ctx) { return doCall(ctx.state, ctx.from); } },
+      // The size is part of the guard. A raise outside the legal window used to be
+      // ACCEPTED and then quietly ignored — the host took the intent, nothing happened,
+      // and no check could tell a button that does nothing from one that works.
+      raise: { phase: 'betting', turn: true,
+               when: function (ctx) { return canRaise(ctx.state, ctx.from) && raiseSizeOk(ctx.state, ctx.from, ctx.msg && ctx.msg.to); },
+               options: function (ctx) { return raiseOptions(ctx.state, ctx.from).map(function (to) { return { to: to }; }); },
+               step: function (ctx) { return doRaise(ctx.state, ctx.from, ctx.msg.to); } },
+      fold:  { phase: 'betting', turn: true,
+               step: function (ctx) { return doFold(ctx.state, ctx.from); } },
+      next:  { host: true, phase: 'handEnd',
+               step: function (ctx) { return startHand(ctx.state); } }
+    },
+
+    // Each beat is keyed on where the hand is, so every new street re-arms it.
+    timers: function (s) {
+      if (s.phase === 'showdown') {
+        return { settle: { key: 'h' + s.hand, delayMs: s.reveal && s.reveal.uncontested ? HOLDEM_FOLDED_WIN_MS : HOLDEM_SHOWDOWN_MS } };
+      }
+      if (s.pending) return { beat: { key: s.hand + ':' + s.street + ':' + s.pending, delayMs: HOLDEM_STREET_MS } };
+      return {};
+    },
+
+    onTimer: function (ctx) {
+      var s = ctx.state;
+      if (ctx.name === 'settle') return endOfHand(s);
+      if (ctx.name === 'beat') return s.pending === 'runout' ? runoutBeat(s) : openStreet(s);
+      return s;
+    },
+
+    // A TV switched on or off mid-game: every phone re-lays itself on the state this
+    // publishes. Safe at any moment, held beat or not — it changes nothing else.
+    onScreensChange: function (s, count) {
+      s.screens = typeof count === 'number' ? count : 0;
+      return s;
+    },
+
+    publicView: function (s) {
+      var status = {}, bets = {};
+      s.order.forEach(function (id) { status[id] = st(s, id); bets[id] = s.bet[id] || 0; });
+      return {
+        phase: s.phase, street: s.street, hand: s.hand,
+        sb: s.sb, bb: s.bb, level: s.level + 1, levels: HOLDEM_LEVELS.length,
+        order: s.order.slice(), names: s.names, emojis: s.emojis,
+        stacks: Object.assign({}, s.stacks), bet: bets, status: status,
+        committed: Object.assign({}, s.committed),
+        board: s.board.slice(),
+        /* While a pot is being awarded there is nothing in the middle any more —
+         * it is already in somebody's stack — but the room is looking at the number
+         * it just won, so show that. */
+        pot: (s.phase === 'showdown' || s.phase === 'handEnd') ? (s.lastPot || 0) : potTotal(s),
+        /* What is already swept in, so the TV can show the pot and the chips still
+         * sitting in front of people without counting the same chip twice. */
+        collected: potTotal(s) - sum(bets),
+        betToMatch: s.betToMatch, minRaise: s.minRaise,
+        toAct: s.toAct, dealer: s.button, blinds: s.blindIds || null,
+        lastAction: Object.assign({}, s.lastAction),
+        banner: s.banner, reveal: s.reveal,
+        startChips: s.startChips,
+        screen: s.screens
+      };
+    },
+
+    /* The ONLY place a hole card leaves the host: the shell sends this to that one
+     * phone as `{t:'private'}`, never to a screen, and never inside `{t:'state'}`. */
+    privateView: function (s, playerId) {
+      var cards = s.hole[playerId];
+      return cards ? { hand: s.hand, cards: cards.slice() } : null;
+    },
+
+    terminal: function (s) {
+      if (s.phase !== 'gameOver') return null;
+      var champ = P.remaining(s.seats)[0] || null;
+      var r = FR.standings.byElimination(s.seats, {
+        detail: function (id, place) { return place === 1 ? 'took the table' : (ordinal(place) + ' out of ' + s.order.length); }
+      });
+      return {
+        title: champ ? (s.names[champ] + ' takes it all') : 'Game over',
+        winnerId: r.winnerId,
+        standings: r.standings.map(function (row) {
+          return { playerId: row.playerId, score: s.stacks[row.playerId] || 0, detail: row.detail };
+        })
+      };
+    }
+  });
+})();

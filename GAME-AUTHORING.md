@@ -125,50 +125,45 @@ include your own copy of it.
 </html>
 ```
 
-**`game.js`** — the whole game. Note the `isHost` branch — and that there is no
-connection code at all: the shell keeps every phone caught up.
+**`game.js`** — the whole game, in two halves. The **core** is the rules as plain
+functions of plain data: no `Table`, no DOM. **`FR.mountGame`** runs it — on the host it
+routes taps through the rules and sends the state to everyone; on every phone it hands
+your `render` what to draw. There is no connection code at all: the shell keeps every
+phone caught up. (`FR` is injected alongside `Table`, like it.)
 ```js
-const root   = document.getElementById('scores');
-const GOAL   = 10;
-let roster   = [];
-let scores   = {};
+const GOAL = 10;
 
-function render() {
-  root.innerHTML = roster.map(p =>
+// The rules. Top level, outside any Table code, so the harness can walk every state.
+const TAP_DUEL = FR.defineGame({
+  init: players => ({ order: players.map(p => p.id), scores: Object.fromEntries(players.map(p => [p.id, 0])) }),
+  players: s => s.order,                                   // who may send intents
+  intents: {
+    tap: {
+      when: ctx => ctx.state.order.every(id => ctx.state.scores[id] < GOAL),   // not after the end
+      step: ctx => { ctx.state.scores[ctx.from] += 1; }
+    }
+  },
+  publicView: s => ({ scores: s.scores }),
+  terminal: s => s.order.some(id => s.scores[id] >= GOAL) ? FR.standings.byScore(s.scores) : null
+});
+
+// The phone. Draws whatever state it is handed; sends taps.
+const root = document.getElementById('scores');
+function render(view) {
+  const scores = view ? view.scores : {};
+  root.innerHTML = Table.players.map(p =>
     `<div class="row ${p.id === Table.me.id ? 'me' : ''}">${p.emoji} ${p.name}` +
     `<span>${scores[p.id] || 0}</span></div>`).join('');
 }
-
-Table.onStart(players => {
-  roster = players;
-  players.forEach(p => scores[p.id] = 0);
-  render();
-});
-
-if (Table.isHost) {
-  Table.onMessage((fromId, msg) => {
-    if (msg.type === 'tap') scores[fromId] = (scores[fromId] || 0) + 1;
-    Table.broadcast({ type: 'state', scores });        // push new state to everyone
-    render();                                           // host renders its own copy too
-
-    const winner = roster.find(p => (scores[p.id] || 0) >= GOAL);
-    if (winner) Table.endGame({                         // hand the result to the shell
-      winnerId: winner.id,
-      standings: roster.slice().sort((a,b)=>(scores[b.id]||0)-(scores[a.id]||0))
-                        .map(p => ({ playerId: p.id, score: scores[p.id] || 0 }))
-    });
-  });
-} else {
-  Table.onMessage((_from, msg) => {
-    if (msg.type === 'state') { scores = msg.scores; render(); }
-  });
-}
-
-document.getElementById('tap').onclick = () => Table.send({ type: 'tap' });
+FR.mountGame(TAP_DUEL, Table, { onWaiting: () => render(null), onState: view => render(view) });
+document.getElementById('tap').onclick = () => Table.send({ t: 'tap' });
 ```
 
 That's a complete multiplayer game: authoritative host, live state sync, a native results
-screen, and Play-Again (free — see [§6](#6-ending-a-game)).
+screen, and Play-Again (free — see [§6](#6-ending-a-game)). `mountGame` calls
+`Table.endGame` once, the moment `terminal` returns a result, and refuses every tap after
+it. The rest of this guide's `Table` reference is what `mountGame` does for you — read it to
+understand the platform, but a game itself only ever writes a core and a render.
 
 ---
 
@@ -238,13 +233,14 @@ harness ever found lived there.
 
 **Your clocks freeze automatically.** `setTimeout` / `setInterval` are shimmed in the
 injected SDK, so a lit fuse or round timer stops while paused and resumes with the exact
-time remaining — no game code required. Prefer `FR.timers()` (named timers you can
-`cancelAll()`) and `FR.clock()` (the table's one game-time clock) over raw calls.
+time remaining — no game code required. A core never schedules anything: it DECLARES the
+timers that should be running (`timers(state)`), and `mountGame` arms them on the shimmed
+clock and cancels them all when the game ends.
 
 Two rules this imposes:
 
 > Never derive game timing from raw `Date.now()` deltas. Drive time with
-> `FR.timers` (which freeze) rather than by comparing wall-clock stamps
+> declared timers (which freeze) rather than by comparing wall-clock stamps
 > (which don't) — otherwise a paused game "catches up" all at once on resume.
 > And never anchor a countdown to when a message ARRIVED (`deadline =
 > Date.now() + limit`): a phone rebuilt from the game's history receives old
@@ -318,23 +314,25 @@ whole table).
 
 ## 5. The authoritative-host pattern (how to structure a game)
 
-The reliable shape for almost every game:
+Every game has the same shape, and `FR` builds it for you:
 
-1. **`onStart`** — build initial state. On the **host**, create the authoritative state
-   (deck, scores, whose turn) and publish it. On a **client**, render a waiting state; the
-   host's first broadcast is on its way (it is delivered after your `onStart`, always).
-2. **Host `onMessage`** — validate the intent (is it this player's turn? is the move
-   legal?), mutate authoritative state, then `Table.broadcast({type:'state', …})` a public
-   snapshot. Ignore illegal intents (better: build on `FR.host`, which refuses them).
-3. **Client `onMessage`** — on `{type:'state', …}`, replace local view and re-render. Clients
-   are pure render functions of the host's state.
-4. **`Table.endGame(...)`** (host) — when the game is decided.
+1. **The core (`FR.defineGame`)** — the rules as data: `init(players, seed)` builds the
+   starting state; each intent declares who may send it and when (`turn`, `host`, `phase`,
+   `when`, `options`) and a `step` that changes the state; `publicView` is what everyone
+   sees, `privateView` what one phone sees; `terminal` says when it's over.
+2. **The mount (`FR.mountGame`)** — on the host, every intent is checked against those
+   guards and refused (changing nothing) unless it passes; accepted ones step the state,
+   and the new views go out — private ones first, then the public one. On every phone,
+   your `onState` gets the views to draw.
+3. **The phone** — sends intents (`Table.send({ t: 'flip' })`) and renders what it is
+   handed. Clients are pure render functions of the host's state.
 
 There is no step for players leaving or reconnecting: the shell owns both (§4).
 
-**Randomness / secrets:** seed `FR.rng(Table.seed)` once (shuffles, dice) — never
-`Math.random()`, anywhere. Clients render host state, so they never diverge. Deal
-private info with `sendTo(playerId, …)` so a hidden hand never rides on a `broadcast`.
+**Randomness / secrets:** randomness comes from `FR.rng(seed)` carried in the state
+(`s.rng = r.state()`) — never `Math.random()`, anywhere. Clients render host state, so
+they never diverge. Private info goes in `privateView`, so a hidden hand never rides on
+the public broadcast.
 
 ---
 
@@ -367,8 +365,7 @@ Table.endGame({
   Again"** button to the host (clients see "waiting"). **Play Again reloads the bundle on
   every device → `onStart` fires fresh.** You need no rematch/restart code of your own —
   just make `onStart` set up a new game.
-- After `endGame`, stop processing further intents for the finished game (the shell overlays
-  the results, but guard your `onMessage` too).
+- After the end, `mountGame` refuses every further intent and leaves no timer armed.
 
 ---
 
@@ -601,31 +598,26 @@ nothing like the second — the same event, carrying how much danger you're in.
 
 ### Game structure: `FR` (fr-game.js)
 
-`Table.feel()` is how a game feels. **`FR` is how a game is shaped** — and it is injected by
-both harnesses exactly the same way, so it is simply available:
+`Table.feel()` is how a game feels. **`FR` is how a game is shaped** — and it is injected
+the same way as `Table`, so it is simply available:
 
 ```js
-var r      = FR.rng(G.seed);        // seeded — use this INSTEAD OF Math.random(), always
-var deck   = FR.deck(cards, r);     // draws, discards, reshuffles itself; deck.left
-var seats  = FR.seats(playerIds);   // turn order, statuses, elimination, survivor
-var table  = FR.host({ ... });      // the reducer that refuses illegal intents for you
-FR.standings.byScore(totals)        // the payload Table.endGame wants
-FR.timers()                         // named timers, cancelAll() when the game ends
-FR.clock(timers)                    // the table's one clock: countdowns anchored
-                                    // to the host, so rebuilt phones agree (re-send
-                                    // state on a timer while one runs)
+FR.defineGame({ init, intents, timers, onTimer, publicView, privateView, terminal, … })
+FR.mountGame(core, Table, { onWaiting, onState, onPrivate })
+var r = FR.rng(s.rng); …; s.rng = r.state();     // seeded, carried in the state
+FR.pure.deck / FR.pure.seats                     // a deck and a turn order as values
+FR.standings.byScore(totals)                     // the payload Table.endGame wants
 ```
 
 Full reference with a complete example game: **[FR-GAME.md](FR-GAME.md)**.
 
 Two rules worth stating here because breaking them costs the most:
 
-1. **Never call `Math.random()` in a game.** Seed `FR.rng` once and store the seed. A game on
-   `Math.random()` cannot be replayed, so a playtest bug can never be reproduced and fuzzing
-   it is meaningless.
-2. **Run timed sequences through `table.hold()` / `table.sequence()`**, not bare `setTimeout`.
-   They freeze input for the duration. STREAK's Flip 3 dealt 2 cards or 4 because the buttons
-   stayed live between forced flips.
+1. **Never call `Math.random()` in a game.** A game on `Math.random()` cannot be replayed,
+   so a playtest bug can never be reproduced and the state explorer can't walk it.
+2. **Pauses between beats are `frozen(state)` plus a declared timer**, not a bare
+   `setTimeout`. Every tap is refused while it holds. STREAK's Flip 3 dealt 2 cards or 4
+   because the buttons stayed live between forced flips.
 
 ### Animation vocabulary
 
@@ -757,12 +749,13 @@ in place** — scores and clocks must not jitter.
 
 A checklist. Violating these produces code that runs but misbehaves.
 
-1. **One bundle, both roles.** Ship a single JS file that branches on `Table.isHost`. Don't
-   write separate host/client bundles.
+1. **The rules are a pure core on `FR.defineGame`, run by `FR.mountGame`** (the validator
+   refuses anything else). One bundle, both roles: `mountGame` knows which phone is the host.
 2. **Only the host mutates game state.** Clients `send` intents and render the host's
    broadcasts. Never let a client change authoritative state locally.
-3. **The host validates every intent.** Check turn ownership and legality in the host's
-   `onMessage`; ignore anything illegal. Never trust a client to send only legal moves.
+3. **Every guard is declared.** Turn, phase, host-only, and argument checks go in the
+   intent's `turn`/`phase`/`host`/`when`, never inside `step` — the phone is offered
+   exactly the moves the host will accept, and the explorer checks that in every state.
 4. **Initialize in `onStart`, and expect it to fire again** (restart reloads the bundle).
    Don't stash "already initialized" flags that survive a reload — a reload is a clean slate.
 5. **Messages are async, ordered, JSON-only.** Payloads must be plain JSON-serializable data.
@@ -776,7 +769,7 @@ A checklist. Violating these produces code that runs but misbehaves.
 10. **Reference assets via HTML/CSS, not runtime `fetch()`** (studio portability).
 11. **`Table` is the whole platform.** No filesystem, sockets, or device APIs beyond standard
     in-webview web APIs. Don't include your own copy of the `Table` SDK — it's injected.
-12. **Randomness lives on the host.** Shuffles/dice use `FR.rng(Table.seed)` on the host only — never `Math.random()`.
+12. **Randomness lives in the state.** Shuffles/dice use `FR.rng(s.rng)` inside the core — never `Math.random()`.
 13. **Keep the bundle small** (it transfers over the air to every joiner).
 14. **Bump `version` on any change; keep `id` stable.** Same `id@version` must be identical
     on every device.
@@ -788,8 +781,9 @@ A checklist. Violating these produces code that runs but misbehaves.
 - **Test:** `node check.mjs` is the gate — run it before every commit (CI runs exactly
   it); `node check.mjs --quick` while iterating. Setup once: `npm ci && npx
   playwright-core install webkit`. It covers validation, headless playtests under
-  bots (hostile input, pauses, warm/cold reconnects, real button presses), shared
-  screens, every phone screen in real WebKit, bundle tests, and mutants. For
+  bots (hostile input, pauses, warm/cold reconnects, real button presses), an
+  exhaustive walk of the core's states (`harness/explore.mjs`), shared
+  screens, every phone screen in real WebKit, and bundle tests. For
   interactive debugging, open the [Playtest Studio](playtest/) (serve the dev-kit
   root, then browse to `playtest/`) and exercise **Drop/Reconnect** there.
 - **Package:** click **Export .zip** in the studio (or zip the folder). That's your bundle.

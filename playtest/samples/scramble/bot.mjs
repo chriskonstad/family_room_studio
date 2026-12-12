@@ -26,8 +26,12 @@ const JUNK = ['zz', 'qjx', 'xylophonists', 'jukebox', 'vrrrt', 'zyzzyva'];
 const WORDS_PER_ROUND = 9;
 
 export default function scrambleBot({ table, playerId, rng, send }) {
+  /* What this phone last drew. Its newest message can be a private one (the
+   * verdict on its last word), so remember the last PUBLIC state it was shown. */
+  const last = table._scView || (table._scView = {});
   const v = table.view(playerId);
-  const s = v && v.s;
+  if (v && v.t === 'state' && v.s) last[playerId] = v.s;
+  const s = last[playerId];
   if (!s) return false;
 
   /* Sit through the reveal rather than skipping it. "Skip" is a legal move, so

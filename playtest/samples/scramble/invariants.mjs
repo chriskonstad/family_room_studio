@@ -132,8 +132,13 @@ export default function scrambleInvariants({ table, players, done, result }) {
   if (paletteFault) return paletteFault;
   const seen = table._scTotals || (table._scTotals = {});
 
+  /* A phone's newest message may be its private one (its words, its last
+   * verdict); what it is SHOWING is the last public state it was sent. */
+  const shown = table._scShown || (table._scShown = {});
   for (const id of players) {
-    const s = table.view(id)?.s;
+    const v = table.view(id);
+    if (v && v.t === 'state' && v.s) shown[id] = v.s;
+    const s = shown[id];
     if (!s) continue;
 
     if (s.round < 0 || s.round >= s.rounds) return `round ${s.round} is outside the game`;
@@ -254,7 +259,7 @@ export default function scrambleInvariants({ table, players, done, result }) {
   const priv = table._scPrivate ||
     (table._scPrivate = { words: new Set(), seen: 0, innocent: null, round: -1 });
   for (const e of table.wire('sendTo')) {
-    const list = e.payload && e.payload.words;
+    const list = e.payload && e.payload.t === 'private' && e.payload.p && e.payload.p.words;
     if (Array.isArray(list)) list.forEach(w => priv.words.add(w));
   }
 

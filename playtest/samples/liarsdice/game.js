@@ -1,235 +1,219 @@
 /* LIAR'S DICE — private dice, public bids, host-authoritative challenges.
    Ones are wild for bids on faces 2-6. Bids on ones count only ones. */
 
+/* ====================================================================== *
+ * The rules, as a pure core (FR.defineGame).
+ *
+ * Plain data in, plain data out: no Table, no DOM, no clock. The dice are rolled
+ * from a seeded stream carried IN the state (`rng`), so a state is everything and
+ * harness/explore.mjs can walk every state a table can reach.
+ *
+ * Everyone is broadcast the table — counts, bids, and nobody's dice until a bluff
+ * is called (that is all a shared screen ever sees). Each phone is sent its own
+ * dice, privately, plus the bids it may make when it is its turn.
+ * ====================================================================== */
+var LD_START_DICE = 5;
+
+var LIARSDICE_CORE = FR.defineGame({
+  id: 'liarsdice',
+
+  init: function (players, seed) {
+    var s = {
+      phase: 'bidding', round: 1, order: players.map(function (p) { return p.id; }), names: {}, emojis: {},
+      diceCount: {}, dice: {}, current: null, lastBid: null, lastBidder: null,
+      reveal: null, loser: null, eliminated: [], banner: '', rng: seed >>> 0
+    };
+    players.forEach(function (p) {
+      s.names[p.id] = p.name;
+      s.emojis[p.id] = p.emoji;
+      s.diceCount[p.id] = LD_START_DICE;
+    });
+    return ldStartRound(s, s.order[0]);
+  },
+
+  phase: function (s) { return s.phase; },
+  seats: function (s) { return { current: s.current, all: s.order }; },
+
+  intents: {
+    bid: { phase: 'bidding', turn: true,
+      options: function (ctx) { return ldBidOptions(ctx.state); },
+      when: function (ctx) { return ldValidBid(ctx.state, ctx.msg.qty, ctx.msg.face); },
+      step: function (ctx) { return ldMakeBid(ctx.state, ctx.from, ctx.msg.qty, ctx.msg.face); } },
+    challenge: { phase: 'bidding', turn: true,
+      when: function (ctx) { return !!ctx.state.lastBid; },
+      step: function (ctx) { return ldChallenge(ctx.state, ctx.from); } },
+    next: { host: true, phase: 'revealed',
+      step: function (ctx) { var s = ctx.state; s.round++; return ldStartRound(s, s.loser); } }
+  },
+
+  /* What everyone sees, the shared screen included: nobody's dice until a challenge
+   * turns them all over (the reveal carries them). */
+  publicView: function (s) {
+    return {
+      phase: s.phase, round: s.round, names: s.names, emojis: s.emojis, order: s.order.slice(),
+      diceCount: Object.assign({}, s.diceCount), current: s.current, lastBid: s.lastBid,
+      lastBidder: s.lastBidder, banner: s.banner, totalDice: ldTotalDice(s), loser: s.loser,
+      eliminated: s.eliminated.slice(), reveal: s.reveal
+    };
+  },
+
+  /* Your own dice, and — on your turn — every bid you may make. */
+  privateView: function (s, id) {
+    return {
+      ownDice: (s.dice[id] || []).slice(),
+      legalBids: id === s.current && s.phase === 'bidding' ? ldBidOptions(s) : []
+    };
+  },
+
+  terminal: function (s) {
+    if (s.phase !== 'gameOver') return null;
+    var alive = ldAlive(s);
+    return {
+      winnerId: alive[0],
+      standings: ldStandings(s).map(function (item) {
+        return { playerId: item.id, score: item.score,
+                 detail: item.score + ' ' + (item.score === 1 ? 'die' : 'dice') + ' left' };
+      })
+    };
+  }
+});
+
+function ldAlive(s) {
+  return s.order.filter(function (id) { return (s.diceCount[id] || 0) > 0; });
+}
+
+function ldNextAliveAfter(s, id, inclusive) {
+  var alive = ldAlive(s);
+  if (!alive.length) return null;
+  var idx = s.order.indexOf(id);
+  if (idx < 0) idx = 0;
+  for (var step = inclusive ? 0 : 1; step <= s.order.length; step++) {
+    var candidate = s.order[(idx + step) % s.order.length];
+    if (alive.indexOf(candidate) !== -1) return candidate;
+  }
+  return alive[0];
+}
+
+/** Every cup still in shakes its dice: a fresh hand each, drawn from the state's stream. */
+function ldStartRound(s, starter) {
+  var alive = ldAlive(s);
+  var r = FR.rng(s.rng);
+  s.order.forEach(function (id) { s.dice[id] = []; });
+  alive.forEach(function (id) {
+    var hand = [];
+    for (var i = 0; i < s.diceCount[id]; i++) hand.push(r.range(1, 6));
+    s.dice[id] = hand.sort(function (a, b) { return a - b; });
+  });
+  s.rng = r.state();
+  s.phase = 'bidding';
+  s.lastBid = null;
+  s.lastBidder = null;
+  s.reveal = null;
+  s.loser = null;
+  s.current = ldNextAliveAfter(s, starter || alive[0], true);
+  s.banner = 'Round ' + s.round + ': ' + s.names[s.current] + ' opens the bidding';
+  return s;
+}
+
+function ldTotalDice(s) {
+  return ldAlive(s).reduce(function (sum, id) { return sum + (s.diceCount[id] || 0); }, 0);
+}
+
+function ldCountFace(s, face) {
+  var n = 0;
+  ldAlive(s).forEach(function (id) {
+    (s.dice[id] || []).forEach(function (d) {
+      if (face === 1 ? d === 1 : (d === face || d === 1)) n++;
+    });
+  });
+  return n;
+}
+
+/** The highest bid there can be: every die still in play. */
+function ldMaxBid(s) { return ldTotalDice(s); }
+
+function ldValidBid(s, qty, face) {
+  qty = Number(qty);
+  face = Number(face);
+  if (!Number.isInteger(qty) || !Number.isInteger(face)) return false;
+  if (qty < 1 || qty > ldMaxBid(s) || face < 1 || face > 6) return false;
+  if (!s.lastBid) return true;
+  return qty > s.lastBid.qty || (qty === s.lastBid.qty && face > s.lastBid.face);
+}
+
+function ldBidOptions(s) {
+  var out = [];
+  for (var qty = 1; qty <= ldMaxBid(s); qty++) {
+    for (var face = 1; face <= 6; face++) {
+      if (ldValidBid(s, qty, face)) out.push({ qty: qty, face: face });
+    }
+  }
+  return out;
+}
+
+function ldBidText(bid) {
+  if (!bid) return 'No bid';
+  return bid.qty + ' x ' + bid.face;
+}
+
+function ldMakeBid(s, from, qty, face) {
+  s.lastBid = { qty: Number(qty), face: Number(face) };
+  s.lastBidder = from;
+  s.current = ldNextAliveAfter(s, from, false);
+  s.banner = s.names[from] + ' bids ' + ldBidText(s.lastBid) + '. ' + s.names[s.current] + ' is up.';
+  return s;
+}
+
+/** A bluff called: count the bid's face across every cup, and the wrong one loses a die. */
+function ldChallenge(s, from) {
+  var actual = ldCountFace(s, s.lastBid.face);
+  var bidWasTrue = actual >= s.lastBid.qty;
+  var loser = bidWasTrue ? from : s.lastBidder;
+  var dice = {};
+  s.order.forEach(function (id) { dice[id] = (s.dice[id] || []).slice(); });
+  s.diceCount[loser] = Math.max(0, (s.diceCount[loser] || 0) - 1);
+  if (s.diceCount[loser] === 0 && s.eliminated.indexOf(loser) === -1) s.eliminated.push(loser);
+  s.phase = 'revealed';
+  s.loser = loser;
+  s.reveal = {
+    challenger: from,
+    bid: { qty: s.lastBid.qty, face: s.lastBid.face },
+    actual: actual,
+    bidWasTrue: bidWasTrue,
+    dice: dice
+  };
+  s.banner = bidWasTrue
+    ? s.names[from] + ' called, but the bid was true. ' + s.names[from] + ' loses a die.'
+    : s.names[from] + ' caught the bluff. ' + s.names[s.lastBidder] + ' loses a die.';
+  if (ldAlive(s).length === 1) s.phase = 'gameOver';
+  return s;
+}
+
+/** Most dice left first; ties keep seat order. */
+function ldStandings(s) {
+  return s.order.slice().sort(function (a, b) {
+    var byDice = (s.diceCount[b] || 0) - (s.diceCount[a] || 0);
+    if (byDice) return byDice;
+    return s.order.indexOf(a) - s.order.indexOf(b);
+  }).map(function (id) { return { id: id, score: s.diceCount[id] || 0 }; });
+}
+
+/* ====================================================================== *
+ * The phone. FR.mountGame runs the core on the host, sends each phone its
+ * views, and hands every phone (host included) the table plus its own hand.
+ * ====================================================================== */
 function createGame(Table, root) {
   const MY = Table.me.id;
-  const START_DICE = 5;
-  const rng = FR.rng(Table.seed);
-  let G = null;
+  const START_DICE = LD_START_DICE;
   let view = null;
-  let table = null;
 
-  function initGame(players) {
-    G = {
-      phase:'bidding', round:1, order:players.map(p => p.id), names:{}, emojis:{},
-      diceCount:{}, dice:{}, current:null, starter:null, lastBid:null, lastBidder:null,
-      reveal:null, loser:null, eliminated:[], banner:''
-    };
-    players.forEach(p => {
-      G.names[p.id] = p.name;
-      G.emojis[p.id] = p.emoji;
-      G.diceCount[p.id] = START_DICE;
-    });
-    G.starter = G.order[0];
-    startRound(G.starter);
-  }
-
-  function aliveIds() {
-    return G.order.filter(id => (G.diceCount[id] || 0) > 0);
-  }
-
-  function nextAliveAfter(id, inclusive) {
-    const alive = aliveIds();
-    if (!alive.length) return null;
-    let idx = G.order.indexOf(id);
-    if (idx < 0) idx = 0;
-    for (let step = inclusive ? 0 : 1; step <= G.order.length; step++) {
-      const candidate = G.order[(idx + step) % G.order.length];
-      if (alive.indexOf(candidate) !== -1) return candidate;
+  FR.mountGame(LIARSDICE_CORE, Table, {
+    onWaiting: () => { view = null; render(); },
+    onState: (pub, priv) => {
+      view = Object.assign({}, pub, { ownDice: [], legalBids: [] }, priv || {});
+      render();
     }
-    return alive[0];
-  }
-
-  function rollDice(count) {
-    const out = [];
-    for (let i = 0; i < count; i++) out.push(rng.range(1, 6));
-    return out.sort((a, b) => a - b);
-  }
-
-  function startRound(starter) {
-    const alive = aliveIds();
-    G.order.forEach(id => { G.dice[id] = []; });
-    alive.forEach(id => { G.dice[id] = rollDice(G.diceCount[id]); });
-    G.phase = 'bidding';
-    G.lastBid = null;
-    G.lastBidder = null;
-    G.reveal = null;
-    G.loser = null;
-    G.starter = nextAliveAfter(starter || alive[0], true);
-    G.current = G.starter;
-    G.banner = 'Round ' + G.round + ': ' + G.names[G.current] + ' opens the bidding';
-  }
-
-  function totalDice() {
-    return aliveIds().reduce((sum, id) => sum + (G.diceCount[id] || 0), 0);
-  }
-
-  function countFace(face) {
-    let n = 0;
-    aliveIds().forEach(id => {
-      (G.dice[id] || []).forEach(d => {
-        if (face === 1 ? d === 1 : (d === face || d === 1)) n++;
-      });
-    });
-    return n;
-  }
-
-  function validBid(qty, face) {
-    qty = Number(qty);
-    face = Number(face);
-    if (!Number.isInteger(qty) || !Number.isInteger(face)) return false;
-    if (qty < 1 || qty > totalDice() || face < 1 || face > 6) return false;
-    if (!G.lastBid) return true;
-    return qty > G.lastBid.qty || (qty === G.lastBid.qty && face > G.lastBid.face);
-  }
-
-  function bidOptions() {
-    const out = [];
-    for (let qty = 1; qty <= totalDice(); qty++) {
-      for (let face = 1; face <= 6; face++) {
-        if (validBid(qty, face)) out.push({ qty, face });
-      }
-    }
-    return out;
-  }
-
-  function makeBid(from, qty, face) {
-    G.lastBid = { qty:Number(qty), face:Number(face) };
-    G.lastBidder = from;
-    G.current = nextAliveAfter(from, false);
-    G.banner = G.names[from] + ' bids ' + bidText(G.lastBid) + '. ' + G.names[G.current] + ' is up.';
-  }
-
-  function challenge(from) {
-    if (!G.lastBid || from !== G.current) return;
-    const actual = countFace(G.lastBid.face);
-    const bidWasTrue = actual >= G.lastBid.qty;
-    const loser = bidWasTrue ? from : G.lastBidder;
-    G.diceCount[loser] = Math.max(0, (G.diceCount[loser] || 0) - 1);
-    if (G.diceCount[loser] === 0 && G.eliminated.indexOf(loser) === -1) G.eliminated.push(loser);
-    G.phase = 'revealed';
-    G.loser = loser;
-    G.reveal = {
-      challenger:from,
-      bid:{ qty:G.lastBid.qty, face:G.lastBid.face },
-      actual,
-      bidWasTrue,
-      dice:copyDice()
-    };
-    G.banner = bidWasTrue
-      ? G.names[from] + ' called, but the bid was true. ' + G.names[from] + ' loses a die.'
-      : G.names[from] + ' caught the bluff. ' + G.names[G.lastBidder] + ' loses a die.';
-    maybeFinish();
-  }
-
-  function maybeFinish() {
-    const alive = aliveIds();
-    if (alive.length === 1) {
-      G.phase = 'gameOver';
-      if (table) table.stop();
-      Table.endGame({
-        winnerId:alive[0],
-        standings:standings().map(item => ({
-          playerId:item.id,
-          score:item.score,
-          detail:item.score + ' ' + (item.score === 1 ? 'die' : 'dice') + ' left'
-        }))
-      });
-      return true;
-    }
-    return false;
-  }
-
-  function nextRound() {
-    if (G.phase !== 'revealed') return;
-    G.round++;
-    startRound(G.loser);
-  }
-
-  function standings() {
-    return G.order.slice().sort((a, b) => {
-      const byDice = (G.diceCount[b] || 0) - (G.diceCount[a] || 0);
-      if (byDice) return byDice;
-      return G.order.indexOf(a) - G.order.indexOf(b);
-    }).map(id => ({ id, score:G.diceCount[id] || 0 }));
-  }
-
-  function copyDice() {
-    const out = {};
-    G.order.forEach(id => { out[id] = (G.dice[id] || []).slice(); });
-    return out;
-  }
-
-  const seatsView = {
-    get all() { return G ? G.order : []; },
-    get current() { return G ? G.current : null; }
-  };
-
-  function buildTable() {
-    return FR.host({
-      state:G, seats:seatsView, hostId:MY, phase:() => G.phase, publish:syncAll,
-      intents:{
-        bid:{ phase:'bidding', turn:true,
-          options:bidOptions,
-          when:ctx => validBid(ctx.msg.qty, ctx.msg.face),
-          run:ctx => makeBid(ctx.from, ctx.msg.qty, ctx.msg.face) },
-        challenge:{ phase:'bidding', turn:true,
-          when:() => !!G.lastBid,
-          run:ctx => challenge(ctx.from) },
-        next:{ host:true, phase:'revealed', run:nextRound }
-      }
-    });
-  }
-
-  function publicFor(id) {
-    const revealed = G.reveal ? G.reveal.dice : null;
-    return {
-      phase:G.phase, round:G.round, names:G.names, emojis:G.emojis, order:G.order.slice(),
-      diceCount:{...G.diceCount}, current:G.current, lastBid:G.lastBid,
-      lastBidder:G.lastBidder, banner:G.banner, totalDice:totalDice(), loser:G.loser,
-      eliminated:G.eliminated.slice(), reveal:G.reveal ? {
-        challenger:G.reveal.challenger,
-        bid:{ qty:G.reveal.bid.qty, face:G.reveal.bid.face },
-        actual:G.reveal.actual,
-        bidWasTrue:G.reveal.bidWasTrue,
-        dice:revealed
-      } : null,
-      ownDice:(G.dice[id] || []).slice(),
-      legalBids:id === G.current && G.phase === 'bidding' ? bidOptions() : []
-    };
-  }
-
-  /* What a shared screen sees: the table with nobody's dice on it until a challenge
-   * turns them all over. A screen is only ever handed broadcasts, so this is its
-   * whole world; phones get the same message and ignore it (their own `state`,
-   * sent privately, carries their dice). */
-  function tableView() {
-    const s = publicFor(null);
-    delete s.ownDice;
-    delete s.legalBids;
-    return s;
-  }
-
-  function syncAll() {
-    if (!G) return;
-    Table.broadcast({ t:'table', s:tableView() });
-    // Never sendTo yourself: the host renders its own copy directly below, and a
-    // self-send loops back into onMessage as a bogus 'state' intent for the reducer
-    // to refuse — noise on the wire and in the rejection log, found by the fuzzer.
-    G.order.forEach(id => { if (id !== MY) Table.sendTo(id, { t:'state', s:publicFor(id) }); });
-    view = publicFor(MY);
-    render();
-  }
-
-  if (Table.isHost) {
-    Table.onStart(players => { initGame(players); table = buildTable(); syncAll(); });
-    Table.onMessage((from, msg) => { if (table) table.handle(from, msg); });
-  } else {
-    Table.onStart(() => { view = null; render(); });
-    Table.onMessage((_from, msg) => {
-      if (msg.t === 'state') { view = msg.s; render(); }
-    });
-  }
+  });
 
   let pickQty = 1;
   let pickFace = 2;
@@ -355,10 +339,7 @@ function createGame(Table, root) {
     return !!(view && view.legalBids || []).some(b => b.qty === pickQty && b.face === pickFace);
   }
 
-  function bidText(bid) {
-    if (!bid) return 'No bid';
-    return bid.qty + ' x ' + bid.face;
-  }
+  const bidText = ldBidText;
 
   function playerName(id) {
     return (view && view.names && view.names[id]) || id || '';

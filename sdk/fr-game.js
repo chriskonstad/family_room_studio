@@ -1,39 +1,46 @@
 /*
- * fr-game.js — the structure every Family Room game was rebuilding by hand.
+ * fr-game.js — how every Family Room game is shaped.
  *
- * `fr-feel.js` is how a game FEELS. This is how a game is SHAPED: the deck, the
- * turn order, who's out, whose round it is, what the scoreboard says at the end.
- * None of that is interesting to write. All of it is easy to write subtly wrong.
+ * A game is a PURE CORE plus a thin shell:
  *
- * It is a library, not a framework. Take one piece or all of them; nothing here
- * requires anything else here, and nothing requires `Table`. That last part is
- * deliberate — a game built on these primitives can be driven, replayed and
- * fuzzed by a plain node script with no browser, no simulator and no Mac.
+ *   FR.defineGame(spec)   the rules as plain functions of plain JSON state: init,
+ *                         intents (with their guards), declared timers, the public
+ *                         and private views, the ending. No Table, no clock, no
+ *                         Math.random — so harness/explore.mjs can walk every
+ *                         reachable state, and tla/FRRunner.tla can reason about it.
+ *   FR.mountGame(core, Table, ui)
+ *                         the only code that touches Table: routes intents, arms the
+ *                         timers the core declares, sends private views before the
+ *                         public one, ends the game exactly once.
+ *
+ * and the building blocks a core is made of:
+ *
+ *   FR.rng(seed)          seeded randomness; rng.state() carries it in the state.
+ *   FR.pure.deck/.seats   a deck and a turn order as immutable values.
+ *   FR.standings          the scoreboard Table.endGame expects.
+ *   FR.timers, FR.clock   named timers and host-anchored countdowns (mountGame's).
  *
  * WHAT WENT WRONG BEFORE, AND WHAT NOW PREVENTS IT
  *
- *   Every game shipped this line, copied verbatim:
- *       const shuffle = a => { for (let i=a.length-1;i>0;i--){ ... Math.random() ... } };
- *   Math.random() cannot be seeded, so no game could be replayed. A bug found in
- *   a playtest could not be reproduced, and fuzzing was pointless because a
- *   failure could never be shown again. `FR.rng(seed)` is the fix, and it is the
- *   reason the rest of this file is testable at all.
+ *   Math.random() cannot be seeded, so no game could be replayed and fuzzing was
+ *   noise. FR.rng is why the rest of this file is testable at all.
  *
- *   Three games hand-rolled `G.alive` + `G.out` + "last one standing", and each
- *   one separately had to remember to check for a winner after a player left
- *   mid-game. `FR.seats` owns that.
+ *   Games hand-rolled "last one standing" and each forgot a winner check somewhere.
+ *   FR.pure.seats owns that.
  *
- *   STREAK's "Flip 3" dealt 2 cards or 4, never 3, because Flip and Bank stayed
- *   live during the 800ms gaps between forced flips and a stray tap re-entered
- *   the sequence. `FR.host` refuses every intent while a scripted sequence is in
- *   flight (`table.hold`), so that bug cannot be written again.
+ *   STREAK's "Flip 3" dealt 2 cards or 4, never 3: a stray tap re-entered the
+ *   sequence during the gaps between forced flips. A core declares `frozen(state)`
+ *   and every intent is refused while it holds, so that bug cannot be written again.
+ *
+ *   Hand-written hosts checked "is this my turn / the right phase / a real option"
+ *   in a different order each, and the phone offered moves the host then refused.
+ *   defineGame checks every intent in one fixed order, and legalMoves is computed
+ *   from the very same guards stepIntent applies.
  *
  * USAGE
  *
- *   Browser (both harnesses inject it, so `FR` is simply there):
- *       var deck = FR.deck(cards, FR.rng(seed));
- *   Node (tests, fuzzing, CI):
- *       import FR from './fr-game.js';
+ *   Browser (the shell injects it, so `FR` is simply there).
+ *   Node (tests, fuzzing, CI):   import FR from './fr-game.js';
  *
  * Everything is plain ES5 and dependency-free: it has to run inside WKWebView on
  * an old iPhone as happily as it runs under node on a headless Linux box.
@@ -41,7 +48,7 @@
 (function (global) {
   'use strict';
 
-  var FR = { version: '1.0.0' };
+  var FR = { version: '2.0.0' };   // 2.0: games are FR.defineGame cores; FR.host, FR.deck, FR.seats removed
 
   /* ------------------------------------------------------------------ *
    * FR.rng — seeded randomness
@@ -91,229 +98,9 @@
 
     /** The seed this generator started from, so a game can publish it. */
     r.seed = s;
+    /** Live uint32 mulberry32 state; FR.rng(r.state()) resumes the exact stream. */
+    r.state = function () { return s; };
     return r;
-  };
-
-  /* ------------------------------------------------------------------ *
-   * FR.deck — a real deck of cards
-   *
-   * Draw from the top, discard to a pile, and when the deck runs out the
-   * discards are reshuffled back in. `left` is the count players want on
-   * screen, which is the whole reason STREAK grew a deck counter.
-   *
-   * "Reshuffle the discards" is the part games get wrong: without it a long
-   * game silently starts drawing `undefined`.
-   * ------------------------------------------------------------------ */
-
-  /**
-   * @param {Array} cards the full deck, any element type.
-   * @param {function} [random] an FR.rng; one is created if omitted.
-   */
-  FR.deck = function (cards, random) {
-    var r = random || FR.rng();
-    var draw = r.shuffle(cards || []);
-    var discard = [];
-    var spent = 0;
-
-    var api = {
-      /** Cards remaining before a reshuffle is needed. Show this to players. */
-      get left() { return draw.length; },
-      /** Cards in the discard pile — what a reshuffle would bring back. */
-      get discarded() { return discard.length; },
-      /** True when both piles are empty and no further draw can succeed. */
-      get exhausted() { return draw.length === 0 && discard.length === 0; },
-      /** How many cards have been drawn in total, across reshuffles. */
-      get drawn() { return spent; },
-
-      /**
-       * Take the top card, reshuffling the discards in first if needed.
-       * @returns {*} the card, or undefined if both piles are empty.
-       */
-      draw: function () {
-        if (!draw.length) api.reshuffle();
-        if (!draw.length) return undefined;
-        spent++;
-        return draw.pop();
-      },
-
-      /** Take up to n cards. Short array if the deck ran dry — never undefined holes. */
-      drawMany: function (n) {
-        var out = [];
-        for (var i = 0; i < n; i++) {
-          var c = api.draw();
-          if (c === undefined) break;
-          out.push(c);
-        }
-        return out;
-      },
-
-      /** Look at the top card without taking it.
-       *  Reshuffles first if the draw pile is empty, exactly as draw() would — otherwise
-       *  peek said "empty" while the very next draw() returned a card, and a game gating
-       *  on `if (!deck.peek()) endRound()` ended a round with a full discard pile. */
-      peek: function () {
-        if (!draw.length) api.reshuffle();
-        return draw.length ? draw[draw.length - 1] : undefined;
-      },
-
-      /** Put a card on the discard pile. */
-      discard: function (card) { discard.push(card); return api; },
-
-      /** Shuffle the discards back under the draw pile. Called automatically. */
-      reshuffle: function () {
-        if (!discard.length) return api;
-        draw = r.shuffle(discard).concat(draw);
-        discard = [];
-        return api;
-      },
-
-      /** Add cards to the draw pile and shuffle them in (a mid-game injection). */
-      add: function (more) {
-        draw = r.shuffle(draw.concat(more));
-        return api;
-      }
-    };
-    return api;
-  };
-
-  /* ------------------------------------------------------------------ *
-   * FR.seats — turn order, player status, and elimination
-   *
-   * The busiest primitive, because it replaces three separate hand-rolled
-   * things that every game had: `nextActiveFrom`, `G.alive`/`G.out`, and the
-   * "did that departure end the game?" check.
-   *
-   * TWO KINDS OF NOT-PLAYING, and the difference matters:
-   *   setStatus(id, 'busted')  temporary. Cleared by startRound().
-   *   eliminate(id)            permanent. Survives startRound(), and the ORDER
-   *                            of eliminations is the final ranking.
-   * Getting these confused is how a busted player never comes back next round.
-   * ------------------------------------------------------------------ */
-
-  /**
-   * @param {Array<string>} ids player ids in seat order (== turn order).
-   */
-  FR.seats = function (ids) {
-    var order = (ids || []).slice();
-    var status = {};                  // id -> 'active' | 'out' | anything a game likes
-    var out = [];                     // elimination order, earliest first
-    var idx = 0;                      // index into `order` of whoever is up
-    var dealer = 0;
-
-    order.forEach(function (id) { status[id] = 'active'; });
-
-    function activeIndexFrom(start, inclusive) {
-      var n = order.length;
-      if (!n) return -1;
-      for (var step = inclusive ? 0 : 1; step <= n; step++) {
-        var i = ((start + step) % n + n) % n;
-        if (status[order[i]] === 'active') return i;
-      }
-      return -1;
-    }
-
-    var api = {
-      /** Every seat, in turn order, however they're doing. */
-      get all() { return order.slice(); },
-      /** Ids still able to take a turn. */
-      get active() { return order.filter(function (id) { return status[id] === 'active'; }); },
-      /** Eliminated ids, earliest knocked out first. */
-      get out() { return out.slice(); },
-      /** Whose turn it is, or null if nobody can play.
-       *
-       *  Status is checked, not just the index. Eliminating the player whose turn it is
-       *  used to leave them as `current` until someone called next() — and FR.host's
-       *  turn guard is `seats.current !== from`, so an eliminated player could still
-       *  take a turn. The Detonator had a live 1500ms window of exactly that. */
-      get current() {
-        var id = idx >= 0 ? order[idx] : null;
-        return (id && status[id] === 'active') ? id : null;
-      },
-      /** Id of the current dealer/starter, for games that rotate who leads.
-       *  Skips eliminated seats — rotation used to advance by one index blindly, so a
-       *  game could render "dealer: Ben" for a player who was knocked out. */
-      get dealer() {
-        var n = order.length;
-        for (var s = 0; s < n; s++) {
-          var id = order[(dealer + s) % n];
-          if (status[id] !== 'out') return id;
-        }
-        return null;
-      },
-      /** True when the game has actually resolved: somebody is out, and at most one
-       *  player is left. Bare `remaining.length <= 1` was true from construction on a
-       *  solo table, so a game polling it declared victory before anything happened. */
-      get settled() { return out.length > 0 && api.remaining.length <= 1; },
-      /** Ids that have NOT been eliminated (may be busted, frozen, etc). */
-      get remaining() {
-        return order.filter(function (id) { return status[id] !== 'out'; });
-      },
-      /** The last player standing, or null while the game is still going. */
-      get survivor() {
-        var left = api.remaining;
-        return left.length === 1 ? left[0] : null;
-      },
-
-      /** Read a seat's status. Unknown ids read as 'out' so a stale id can't play. */
-      status: function (id) { return status[id] || 'out'; },
-      /** True only for 'active'. */
-      isActive: function (id) { return status[id] === 'active'; },
-
-      /**
-       * Set a TEMPORARY status ('busted', 'frozen', 'stayed', 'ready'…).
-       * Cleared by startRound(). Use eliminate() for permanent removal.
-       */
-      setStatus: function (id, s) {
-        // 'out' is eliminate()'s word, and only eliminate() records the ORDER that
-        // becomes the ranking. Letting a game set it here dropped the player from the
-        // scoreboard entirely: remaining shrank, `out` stayed empty, and byElimination
-        // returned fewer rows than there were seats.
-        if (s === 'out') return api.eliminate(id);
-        if (status[id] !== undefined && status[id] !== 'out') status[id] = s;
-        return api;
-      },
-
-      /**
-       * Knock a player out for the rest of the GAME. Idempotent, so calling it
-       * from both a game rule and a player-left handler is safe.
-       */
-      eliminate: function (id) {
-        if (status[id] === undefined || status[id] === 'out') return api;
-        status[id] = 'out';
-        out.push(id);
-        return api;
-      },
-
-      /**
-       * Begin a round: everyone not eliminated becomes active again, and the
-       * turn passes to the first active player at or after the dealer.
-       * @param {boolean} [rotateDealer] pass true from the SECOND round on.
-       */
-      startRound: function (rotateDealer) {
-        if (rotateDealer && order.length) dealer = (dealer + 1) % order.length;
-        order.forEach(function (id) { if (status[id] !== 'out') status[id] = 'active'; });
-        idx = activeIndexFrom(dealer, true);
-        return api.current;
-      },
-
-      /**
-       * Pass play to the next active seat.
-       * @returns {?string} the new current id, or null when nobody is active —
-       *          which is how a round ends, so check for it.
-       */
-      next: function () {
-        idx = activeIndexFrom(idx, false);
-        return api.current;
-      },
-
-      /** Force play to a specific seat (a targeted attack, a chosen starter). */
-      moveTo: function (id) {
-        var at = order.indexOf(id);
-        if (at >= 0 && status[id] === 'active') idx = at;
-        return api.current;
-      }
-    };
-    return api;
   };
 
   /* ------------------------------------------------------------------ *
@@ -352,12 +139,12 @@
     /**
      * Rank a last-one-standing game: the survivor first, then the eliminated in
      * reverse order of going out (whoever lasted longest ranks higher).
-     * @param {Object} seats an FR.seats
+     * @param {Object} seats an FR.pure.seats state
      * @param {Object} [opts] { detail:fn(id,place)->string }
      */
     byElimination: function (seats, opts) {
       opts = opts || {};
-      var survivors = seats.remaining;
+      var survivors = FR.pure.seats.remaining(seats);
       var ranked = survivors.concat(seats.out.slice().reverse());
       return {
         winnerId: survivors.length === 1 ? survivors[0] : null,
@@ -505,299 +292,884 @@
   };
 
   /* ------------------------------------------------------------------ *
-   * FR.host — the host-authoritative intent reducer
+   * FR.pure — pure JSON-value helpers (Functional Core building blocks)
    *
-   * Clients send intents; the host decides. Every game wrote that switch by
-   * hand, and every game had to remember the same four checks. Missing any one
-   * of them is a real bug that shipped at least once:
-   *
-   *   1. Is this a known intent?          (unknown -> silently ignore)
-   *   2. Is the game in a phase for it?   (a tap on the results screen)
-   *   3. Is it this player's turn?        (out-of-turn taps mutating state)
-   *   4. Is a scripted sequence running?  (STREAK's Flip 3 dealing 2 or 4)
-   *
-   * Check 4 is the one nobody thinks of until it bites. `hold()` is how a game
-   * runs a timed sequence — a forced flip, a dramatic pause before the round-end
-   * banner — with the table's inputs frozen for the duration.
+   * Every helper here takes plain JSON values and returns NEW plain JSON
+   * values without ever mutating its inputs. A game state built from
+   * these primitives is serializable, cloneable, hashable, and directly
+   * model-checkable by BFS state-space exploration.
    * ------------------------------------------------------------------ */
 
-  /**
-   * @param {Object} cfg
-   * @param {Object} cfg.state       your game state; handed to every intent.
-   * @param {function} cfg.publish   called after any accepted intent, and after
-   *                                 a hold ends. Broadcast your view here.
-   * @param {Object} cfg.intents     name -> handler or { turn, phase, run }.
-   *        handler(ctx) where ctx = { from, msg, state, table }.
-   *        Options: turn:true   only the current seat may send it
-   *                 host:true   only the host may send it (needs cfg.hostId)
-   *                 phase:'x'   only in that phase (string or array)
-   *                 when:fn     (ctx) -> bool, any guard turn/host/phase can't express.
-   *                             Checked by BOTH handle() and legalMoves(), so they can't
-   *                             disagree about what's legal.
-   *                 options:fn  (ctx) -> [{...args}] this intent would accept right now.
-   *                             Declaring it is what lets legalMoves() enumerate the move
-   *                             space, so the game can be fuzzed without a DOM.
-   *                 hidden:true keep it out of legalMoves ('hello' and friends)
-   *                 run:fn      the handler itself
-   * @param {Object} [cfg.seats]     an FR.seats; required for turn:true.
-   * @param {Array<string>} [cfg.players] roster ids, for a game with no turn order —
-   *        without either, ANY id can send intents.
-   * @param {function} [cfg.phase]   () -> current phase string.
-   * @param {Object} [cfg.timers]    an FR.timers; a private one is made if absent.
-   */
-  FR.host = function (cfg) {
-    cfg = cfg || {};
-    var intents = cfg.intents || {};
-    var timers = cfg.timers || FR.timers();
-    /* Freezes must COMPOSE. `busy` used to be a single boolean that every hold and
-     * sequence set and cleared unconditionally, which meant the SHORTEST one won: a
-     * 200ms hold started inside a 1000ms hold thawed the table 800ms early, a hold
-     * expiring mid-sequence let a tap land between scripted steps, and a hold cleared a
-     * manual freeze() the game never released. All three are the Flip-3 failure — input
-     * accepted during a scripted moment — reintroduced one level up.
-     *
-     * So: a set of outstanding freeze tokens, plus a separate manual flag. The table is
-     * live only when nothing holds it. */
-    var freezeTokens = {};
-    var freezeSeq = 0;
-    var manualFreeze = false;
-    function isBusy() {
-        if (manualFreeze) return true;
-        for (var k in freezeTokens) if (freezeTokens.hasOwnProperty(k)) return true;
-        return false;
+  function cloneJson(v) {
+    if (v === null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) {
+      var arr = new Array(v.length);
+      for (var i = 0; i < v.length; i++) arr[i] = cloneJson(v[i]);
+      return arr;
     }
-    function acquireFreeze() { var id = 'f' + (++freezeSeq); freezeTokens[id] = true; return id; }
-    function releaseFreeze(id) { delete freezeTokens[id]; }
+    var out = {};
+    var keys = Object.keys(v);
+    for (var j = 0; j < keys.length; j++) {
+      var k = keys[j];
+      out[k] = cloneJson(v[k]);
+    }
+    return out;
+  }
 
-    var rejected = [];        // names of intents refused, newest last — for tests
-    var refusedTotal = 0;     // every refusal ever, so a test can tell one happened
+  function equalJson(a, b) {
+    if (a === b) return true;
+    if (a !== a && b !== b) return true;
+    if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+    var arrA = Array.isArray(a);
+    var arrB = Array.isArray(b);
+    if (arrA !== arrB) return false;
+    if (arrA) {
+      if (a.length !== b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!equalJson(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    var ka = Object.keys(a);
+    var kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (var j = 0; j < ka.length; j++) {
+      var key = ka[j];
+      if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+      if (!equalJson(a[key], b[key])) return false;
+    }
+    return true;
+  }
 
-    function phaseNow() { return cfg.phase ? cfg.phase() : null; }
+  var pureDeck = {
+    init: function (cards, rng) {
+      var r = rng || FR.rng();
+      return {
+        draw: r.shuffle(cloneJson(cards || [])),
+        discard: [],
+        spent: 0
+      };
+    },
+    left: function (d) { return d.draw.length; },
+    discarded: function (d) { return d.discard.length; },
+    exhausted: function (d) { return d.draw.length === 0 && d.discard.length === 0; },
+    drawn: function (d) { return d.spent; },
+    reshuffle: function (d, rng) {
+      if (!d.discard.length) {
+        return { draw: cloneJson(d.draw), discard: [], spent: d.spent };
+      }
+      var r = rng || FR.rng();
+      var refilled = r.shuffle(cloneJson(d.discard)).concat(cloneJson(d.draw));
+      return { draw: refilled, discard: [], spent: d.spent };
+    },
+    peek: function (d, rng) {
+      var next = d.draw.length
+        ? { draw: cloneJson(d.draw), discard: cloneJson(d.discard), spent: d.spent }
+        : pureDeck.reshuffle(d, rng);
+      var card = next.draw.length ? cloneJson(next.draw[next.draw.length - 1]) : undefined;
+      return { card: card, deck: next };
+    },
+    draw: function (d, rng) {
+      var next = d.draw.length
+        ? { draw: cloneJson(d.draw), discard: cloneJson(d.discard), spent: d.spent }
+        : pureDeck.reshuffle(d, rng);
+      if (!next.draw.length) return { card: undefined, deck: next };
+      var card = next.draw.pop();
+      next.spent += 1;
+      return { card: card, deck: next };
+    },
+    drawMany: function (d, n, rng) {
+      var r = rng || FR.rng();
+      var cur = { draw: cloneJson(d.draw), discard: cloneJson(d.discard), spent: d.spent };
+      var cards = [];
+      for (var i = 0; i < n; i++) {
+        var step = pureDeck.draw(cur, r);
+        cur = step.deck;
+        if (step.card === undefined) break;
+        cards.push(step.card);
+      }
+      return { cards: cards, deck: cur };
+    },
+    discard: function (d, card) {
+      var nextDiscard = cloneJson(d.discard);
+      nextDiscard.push(cloneJson(card));
+      return { draw: cloneJson(d.draw), discard: nextDiscard, spent: d.spent };
+    },
+    add: function (d, more, rng) {
+      var r = rng || FR.rng();
+      return {
+        draw: r.shuffle(cloneJson(d.draw).concat(cloneJson(more || []))),
+        discard: cloneJson(d.discard),
+        spent: d.spent
+      };
+    }
+  };
 
-    function refuse(name, why) {
-      rejected.push({ intent: name, why: why });
-      refusedTotal++;
-      if (rejected.length > 50) rejected.shift();
+  function pureActiveIndexFrom(st, start, inclusive) {
+    var order = st.order;
+    var n = order.length;
+    if (!n) return -1;
+    for (var step = inclusive ? 0 : 1; step <= n; step++) {
+      var i = ((start + step) % n + n) % n;
+      if (st.status[order[i]] === 'active') return i;
+    }
+    return -1;
+  }
+
+  var pureSeats = {
+    init: function (ids) {
+      var order = (ids || []).slice();
+      var status = {};
+      for (var i = 0; i < order.length; i++) status[order[i]] = 'active';
+      return { order: order, status: status, out: [], idx: 0, dealer: 0 };
+    },
+    all: function (st) { return st.order.slice(); },
+    active: function (st) {
+      return st.order.filter(function (id) { return st.status[id] === 'active'; });
+    },
+    out: function (st) { return st.out.slice(); },
+    current: function (st) {
+      var id = (st.idx >= 0 && st.idx < st.order.length) ? st.order[st.idx] : null;
+      return (id && st.status[id] === 'active') ? id : null;
+    },
+    dealer: function (st) {
+      var n = st.order.length;
+      for (var s = 0; s < n; s++) {
+        var id = st.order[((st.dealer + s) % n + n) % n];
+        if (st.status[id] !== 'out') return id;
+      }
+      return null;
+    },
+    remaining: function (st) {
+      return st.order.filter(function (id) { return st.status[id] !== 'out'; });
+    },
+    settled: function (st) {
+      return st.out.length > 0 && pureSeats.remaining(st).length <= 1;
+    },
+    survivor: function (st) {
+      var left = pureSeats.remaining(st);
+      return left.length === 1 ? left[0] : null;
+    },
+    status: function (st, id) { return st.status[id] || 'out'; },
+    isActive: function (st, id) { return st.status[id] === 'active'; },
+    eliminate: function (st, id) {
+      var next = cloneJson(st);
+      if (next.status[id] === undefined || next.status[id] === 'out') return next;
+      next.status[id] = 'out';
+      next.out.push(id);
+      return next;
+    },
+    setStatus: function (st, id, s) {
+      if (s === 'out') return pureSeats.eliminate(st, id);
+      var next = cloneJson(st);
+      if (next.status[id] !== undefined && next.status[id] !== 'out') {
+        next.status[id] = s;
+      }
+      return next;
+    },
+    startRound: function (st, rotateDealer) {
+      var next = cloneJson(st);
+      if (rotateDealer && next.order.length) {
+        next.dealer = (next.dealer + 1) % next.order.length;
+      }
+      for (var i = 0; i < next.order.length; i++) {
+        var id = next.order[i];
+        if (next.status[id] !== 'out') next.status[id] = 'active';
+      }
+      next.idx = pureActiveIndexFrom(next, next.dealer, true);
+      return next;
+    },
+    next: function (st) {
+      var next = cloneJson(st);
+      next.idx = pureActiveIndexFrom(next, next.idx, false);
+      return next;
+    },
+    moveTo: function (st, id) {
+      var next = cloneJson(st);
+      var at = next.order.indexOf(id);
+      if (at >= 0 && next.status[id] === 'active') next.idx = at;
+      return next;
+    }
+  };
+
+  FR.pure = {
+    clone: cloneJson,
+    equal: equalJson,
+    deck: pureDeck,
+    seats: pureSeats
+  };
+
+  /* ------------------------------------------------------------------ *
+   * FR.defineGame & FR.mountGame — Pure Functional Core / Imperative Shell
+   *
+   * `FR.defineGame(spec)` wraps a pure game state machine (init, intents,
+   * declarative timers, public/private view projections, terminal result)
+   * into a deterministic core that runs headlessly in Node for BFS state-
+   * space verification AND mounts onto `Table` in WKWebView via `core.mount`.
+   * ------------------------------------------------------------------ */
+
+  function normalizeMeta(meta, players) {
+    meta = meta || {};
+    var hostId = meta.hostId;
+    if (!hostId && Array.isArray(players) && players.length) {
+      hostId = typeof players[0] === 'string' ? players[0] : players[0].id;
+    }
+    return {
+      hostId: hostId || null,
+      teams: meta.teams || null,
+      screens: typeof meta.screens === 'number' ? meta.screens : null,
+      now: typeof meta.now === 'number' ? meta.now : 0
+    };
+  }
+
+  function isStepEnvelope(raw, draft) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    if (!Object.prototype.hasOwnProperty.call(raw, 'state')) return false;
+    var keys = Object.keys(raw);
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i] !== 'state' && keys[i] !== 'effects') return false;
+    }
+    if (raw.effects !== undefined && !Array.isArray(raw.effects)) return false;
+    if (keys.length === 1 && draft && typeof draft === 'object' &&
+        Object.prototype.hasOwnProperty.call(draft, 'state') &&
+        Object.keys(draft).length === 1 &&
+        (raw.state === null || typeof raw.state !== 'object')) {
+      return false;
+    }
+    return true;
+  }
+
+  function normalizeStepOutput(raw, draft) {
+    if (raw === undefined) {
+      return { state: cloneJson(draft), effects: [] };
+    }
+    if (isStepEnvelope(raw, draft)) {
+      return {
+        state: cloneJson(raw.state),
+        effects: raw.effects ? cloneJson(raw.effects) : []
+      };
+    }
+    return { state: cloneJson(raw), effects: [] };
+  }
+
+  FR.defineGame = function (spec) {
+    if (!spec || typeof spec.publicView !== 'function') {
+      // Defaulting to the whole state would broadcast every secret in it.
+      throw new Error('FR.defineGame: publicView(state, meta) is required — say what everyone may see');
+    }
+    if (!spec || typeof spec.init !== 'function') {
+      throw new Error('FR.defineGame requires a spec object with an init(players, seed, meta) function');
+    }
+    var intents = spec.intents || {};
+
+    function normalizeIntentSpec(ispec) { return ispec; }
+
+    function isFrozen(state) {
+      return !!(spec.frozen && spec.frozen(state));
     }
 
-    var api = {
-      /** True while any hold, sequence or manual freeze is holding the table. */
-      get busy() { return isBusy(); },
-      /** Why recent intents were refused. Diagnostics for tests and fuzzing. */
-      get rejected() { return rejected.slice(); },
-      /** How many intents have ever been refused. `rejected` keeps only the newest 50,
-       *  so its length cannot tell a test whether the intent it just sent was turned away. */
-      get refusedTotal() { return refusedTotal; },
+    function phaseOf(state) {
+      return spec.phase ? spec.phase(state) : null;
+    }
 
-      /**
-       * The intent table itself — every name and how it is guarded. This is the
-       * vocabulary a coverage report must be measured against: reading it out of the
-       * source with a regex found ONE intent (`hello`) in a game that sends through
-       * its own helper, so nothing could ever be reported as untested there.
-       * @returns {Array<{name, hidden, host, turn, phase, options, when}>}
-       */
+    function resolveSeats(state) {
+      if (!spec.seats) return null;
+      var s = spec.seats(state);
+      if (!s) return null;
+      if (Array.isArray(s.order) && s.status && typeof s.status === 'object') {
+        return {
+          current: pureSeats.current(s),
+          all: s.order.slice()
+        };
+      }
+      return {
+        current: s.current || null,
+        all: Array.isArray(s.all) ? s.all.slice() : null
+      };
+    }
+
+    function resolveRoster(state, seatsInfo) {
+      if (seatsInfo && seatsInfo.all) return seatsInfo.all;
+      if (spec.players) {
+        var p = spec.players(state);
+        return Array.isArray(p) ? p.slice() : null;
+      }
+      return null;
+    }
+
+    var core = {
+      isPureCore: true,
+      id: spec.id || null,
+      spec: spec,
+
+      init: function (players, seed, meta) {
+        var s = (seed === undefined ? 1 : seed) >>> 0;
+        var m = normalizeMeta(meta, players);
+        var st = spec.init(cloneJson(players), s, m);
+        return cloneJson(st);
+      },
+
       describe: function () {
         return Object.keys(intents).map(function (name) {
-          var spec = intents[name];
-          if (typeof spec === 'function') spec = { run: spec };
-          return { name: name, hidden: !!spec.hidden, host: !!spec.host, turn: !!spec.turn,
-                   phase: spec.phase ? [].concat(spec.phase) : null,
-                   options: typeof spec.options === 'function', when: typeof spec.when === 'function' };
+          var ispec = normalizeIntentSpec(intents[name]);
+          return {
+            name: name,
+            hidden: !!ispec.hidden,
+            host: !!ispec.host,
+            turn: !!ispec.turn,
+            phase: ispec.phase ? [].concat(ispec.phase) : null,
+            options: typeof ispec.options === 'function',
+            when: typeof ispec.when === 'function'
+          };
         });
       },
-      timers: timers,
 
-      /**
-       * Feed one client intent in. Wire it up as:
-       *     Table.onMessage(function (from, msg) { table.handle(from, msg); });
-       * @returns {boolean} true if the intent was accepted and ran.
-       */
-      handle: function (from, msg) {
-        var name = msg && msg.t;
-        var spec = name && intents[name];
-        if (!spec) { refuse(name, 'unknown'); return false; }
-        if (typeof spec === 'function') spec = { run: spec };
-
-        // Frozen first: during a hold NOTHING gets through, whatever it is.
-        if (isBusy()) { refuse(name, 'busy'); return false; }
-
-        // Is the sender even at this table? Found by the fuzzer, which handed a
-        // seatless id to a game whose "next round" intent was open to everyone —
-        // and it was allowed to advance the round. The shell only delivers
-        // messages from seated players today, so this is defence in depth, but a
-        // departed or stale id reaching a game must never move it.
-        //
-        // A game with no turn order has no `seats`, and used to get NO check at all:
-        // BLITZ let an unseated id tap its way onto the scoreboard. Pass `players`
-        // (a plain list of ids) and simple games are covered too.
-        var roster = cfg.seats ? cfg.seats.all : cfg.players;
-        if (roster && roster.indexOf(from) === -1) {
-          refuse(name, 'not-seated'); return false;
-        }
-
-        // Host-only verbs — "start the round", "deal the next hand", "light the fuse".
-        // Every game hand-wrote `from === Table.me.id` for these and it is easy to leave
-        // out, at which point any player can drive the table's pacing.
-        if (spec.host && from !== cfg.hostId) { refuse(name, 'not-host'); return false; }
-
-        if (spec.phase) {
-          var want = [].concat(spec.phase);
-          if (want.indexOf(phaseNow()) === -1) { refuse(name, 'phase'); return false; }
-        }
-        if (spec.turn) {
-          if (!cfg.seats) { refuse(name, 'no-seats'); return false; }
-          if (cfg.seats.current !== from) { refuse(name, 'turn'); return false; }
-        }
-        // Any guard the built-in ones can't express. It is checked HERE and in
-        // legalMoves(), which is the point: a guard written inside run() would let
-        // legalMoves offer a move the host then refuses, and the two must not disagree
-        // or the fuzzer spends its time on moves that do nothing.
-        if (spec.when && !spec.when({ from: from, msg: msg, state: cfg.state, table: api })) {
-          refuse(name, 'when'); return false;
-        }
-
-        spec.run({ from: from, msg: msg, state: cfg.state, table: api });
-        if (cfg.publish) cfg.publish();
-        return true;
+      players: function (state) {
+        var seatsInfo = resolveSeats(state);
+        return resolveRoster(state, seatsInfo);
       },
 
-      /**
-       * Every move `playerId` could legally make right now, as concrete messages.
-       *
-       * This is the answer to "how do you fuzz a game you can't click". A bot driving
-       * through the DOM has to reverse-engineer the move set from rendered HTML, which
-       * works until a game expresses a move as two taps (select a card, then play it) or
-       * as typed text — and then the bot stalls and the game looks broken when it isn't.
-       *
-       * The host already knows the answer: it has the intent table and the state. An
-       * intent declares `options(ctx)` returning the argument sets it would accept, and
-       * this enumerates them, applying the same turn / host / phase / busy checks that
-       * `handle` would. An intent with no `options` contributes its bare verb.
-       *
-       * The UI becomes one view of this list rather than the only place it exists.
-       *
-       * @returns {Array<Object>} messages you can pass straight to handle().
-       */
-      legalMoves: function (playerId) {
-        if (isBusy()) return [];                   // frozen: nothing is legal
+      phase: function (state) {
+        return phaseOf(state);
+      },
+
+      frozen: function (state) {
+        return isFrozen(state);
+      },
+
+      legalMoves: function (state, playerId, meta) {
+        if (isFrozen(state)) return [];
+        var m = normalizeMeta(meta);
+        var seatsInfo = resolveSeats(state);
+        var roster = resolveRoster(state, seatsInfo);
+        if (roster && roster.indexOf(playerId) === -1) return [];
+        var curPhase = phaseOf(state);
         var out = [];
-        Object.keys(intents).forEach(function (name) {
-          var spec = intents[name];
-          if (typeof spec === 'function') spec = { run: spec };
-          if (spec.hidden) return;                 // resync verbs like `hello`
-          if (spec.host && playerId !== cfg.hostId) return;
-          if (spec.turn && (!cfg.seats || cfg.seats.current !== playerId)) return;
-          if (spec.phase && [].concat(spec.phase).indexOf(phaseNow()) === -1) return;
-          var known = cfg.seats ? cfg.seats.all : cfg.players;
-          if (known && known.indexOf(playerId) === -1) return;
+        var names = Object.keys(intents);
 
-          /* `when` sees exactly what handle() would show it: a concrete message. It used
-           * to be called here with NO msg, so a guard like `validBid(ctx.msg.qty, …)` —
-           * natural, since handle() always passes one — threw on every enumeration, and
-           * Liar's Dice's whole move space silently came back empty. With options, each
-           * candidate is checked on its own, so legalMoves never offers a move handle()
-           * would refuse. */
-          var ctx = { from: playerId, state: cfg.state, table: api, msg: { t: name } };
-          var args = spec.options ? spec.options(ctx) : null;
+        for (var i = 0; i < names.length; i++) {
+          var name = names[i];
+          var ispec = normalizeIntentSpec(intents[name]);
+          if (ispec.hidden) continue;
+          if (ispec.host && playerId !== m.hostId) continue;
+          if (ispec.turn && (!seatsInfo || seatsInfo.current !== playerId)) continue;
+          if (ispec.phase && [].concat(ispec.phase).indexOf(curPhase) === -1) continue;
+
+          var baseCtx = {
+            state: state, from: playerId, msg: { t: name },
+            hostId: m.hostId, teams: m.teams, screens: m.screens, now: m.now
+          };
+          var args = ispec.options ? ispec.options(baseCtx) : null;
           if (!args) {
-            if (spec.when && !spec.when(ctx)) return;
+            if (ispec.when && !ispec.when(baseCtx)) continue;
             out.push({ t: name });
-            return;
+            continue;
           }
-          args.forEach(function (a) {
-            var msg = Object.assign({ t: name }, a);
-            if (spec.when && !spec.when({ from: playerId, state: cfg.state, table: api, msg: msg })) return;
+          for (var j = 0; j < args.length; j++) {
+            var a = args[j];
+            var msg = { t: name };
+            if (a && typeof a === 'object') {
+              var ak = Object.keys(a);
+              for (var k = 0; k < ak.length; k++) {
+                if (ak[k] !== 't') msg[ak[k]] = a[ak[k]];
+              }
+            }
+            var optCtx = {
+              state: state, from: playerId, msg: msg,
+              hostId: m.hostId, teams: m.teams, screens: m.screens, now: m.now
+            };
+            if (ispec.when && !ispec.when(optCtx)) continue;
             out.push(msg);
-          });
-        });
+          }
+        }
         return out;
       },
 
-      /**
-       * Freeze the table for `ms`, then run fn and publish.
-       *
-       * This is what a dramatic pause is FOR: players need a moment to see the
-       * bust that ended the round before the modal covers it. Freezing input is
-       * not a side effect of that pause, it IS the point — an accepted tap
-       * during the gap is how a forced sequence loses count of itself.
-       *
-       * Nesting is allowed; the table stays frozen until the last one finishes.
-       */
-      hold: function (ms, fn) {
-        var token = acquireFreeze();
-        var name = 'fr:hold:' + token;
-        timers.after(name, ms, function () {
-          releaseFreeze(token);             // only THIS hold; others keep the table frozen
-          if (fn) fn();
-          if (cfg.publish) cfg.publish();
-        });
-        if (cfg.publish) cfg.publish();     // show the held frame immediately
-        return api;
-      },
-
-      /**
-       * Run a sequence of steps `ms` apart with the table frozen throughout —
-       * a forced multi-card flip, a countdown, a cascade of reveals.
-       * @param {number} ms gap between steps
-       * @param {Array<function>} steps
-       * @param {function} [done] after the last step
-       */
-      sequence: function (ms, steps, done) {
-        var i = 0;
-        var token = acquireFreeze();
-        // A per-sequence timer name. A fixed 'fr:seq' meant a second sequence silently
-        // cancelled the first one's pending step, so its remaining steps and its `done`
-        // never ran — no error, just a game quietly missing half a scripted moment.
-        var name = 'fr:seq:' + token;
-        function step() {
-          if (i >= steps.length) {
-            releaseFreeze(token);
-            if (done) done();
-            if (cfg.publish) cfg.publish();
-            return;
+      timers: function (state) {
+        if (!spec.timers) return {};
+        var raw = spec.timers(state);
+        if (!raw || typeof raw !== 'object') return {};
+        var out = {};
+        var names = Object.keys(raw);
+        for (var i = 0; i < names.length; i++) {
+          var name = names[i];
+          var val = raw[name];
+          if (val === null || val === undefined || val === false) continue;
+          if (typeof val === 'number') {
+            out[name] = { key: name, delayMs: Math.max(0, val) };
+          } else if (typeof val === 'object') {
+            var delayMs = typeof val.delayMs === 'number'
+              ? Math.max(0, val.delayMs)
+              : (typeof val.ms === 'number' ? Math.max(0, val.ms) : 0);
+            var key = (val.key !== undefined && val.key !== null) ? val.key : name;
+            out[name] = { key: key, delayMs: delayMs };
           }
-          try {
-            steps[i++]();
-          } catch (e) {
-            // A throwing step must not wedge the table frozen forever, which is what
-            // happened before: no timer was armed to clear the flag, so every intent was
-            // refused for the rest of the game with no way back.
-            releaseFreeze(token);
-            if (cfg.publish) cfg.publish();
-            throw e;
-          }
-          if (cfg.publish) cfg.publish();
-          timers.after(name, ms, step);
         }
-        step();
-        return api;
+        return out;
       },
 
-      /**
-       * Freeze or thaw input by hand, for a game whose timed sequence is its own.
-       *
-       * `hold` and `sequence` cover the common shapes, but some sequences are variable
-       * length and interruptible — STREAK's forced flips can pause mid-run to ask the
-       * player who to target. Those games still need the guard, and writing it as
-       * `if (myQueue.length || myFlag) return;` at the top of every intent is exactly
-       * the check that gets forgotten, which is how Flip 3 dealt two cards or four.
-       *
-       * While frozen, handle() refuses everything and legalMoves() is empty.
-       */
-      freeze: function (on) {
-        manualFreeze = !!on;
-        return api;
+      stepIntent: function (state, from, msg, meta) {
+        var name = msg && msg.t;
+        var hasIntent = name && Object.prototype.hasOwnProperty.call(intents, name);
+        if (!hasIntent) return { accepted: false, why: 'unknown', state: state, effects: [] };
+        var ispec = normalizeIntentSpec(intents[name]);
+        var stepFn = ispec.step;
+
+        // Guard order: unknown -> busy -> not-seated -> not-host -> phase -> no-seats/turn -> when.
+        if (isFrozen(state)) return { accepted: false, why: 'busy', state: state, effects: [] };
+
+        var m = normalizeMeta(meta);
+        var seatsInfo = resolveSeats(state);
+        var roster = resolveRoster(state, seatsInfo);
+        if (roster && roster.indexOf(from) === -1) {
+          return { accepted: false, why: 'not-seated', state: state, effects: [] };
+        }
+        if (ispec.host && from !== m.hostId) {
+          return { accepted: false, why: 'not-host', state: state, effects: [] };
+        }
+        if (ispec.phase) {
+          var want = [].concat(ispec.phase);
+          if (want.indexOf(phaseOf(state)) === -1) {
+            return { accepted: false, why: 'phase', state: state, effects: [] };
+          }
+        }
+        if (ispec.turn) {
+          if (!seatsInfo) return { accepted: false, why: 'no-seats', state: state, effects: [] };
+          if (seatsInfo.current !== from) return { accepted: false, why: 'turn', state: state, effects: [] };
+        }
+        var guardCtx = {
+          state: state, from: from, msg: msg,
+          hostId: m.hostId, teams: m.teams, screens: m.screens, now: m.now
+        };
+        if (ispec.when && !ispec.when(guardCtx)) {
+          return { accepted: false, why: 'when', state: state, effects: [] };
+        }
+
+        var draft = cloneJson(state);
+        var stepCtx = {
+          state: draft, from: from, msg: cloneJson(msg),
+          hostId: m.hostId, teams: m.teams, screens: m.screens, now: m.now
+        };
+        var raw = stepFn(stepCtx);
+        var norm = normalizeStepOutput(raw, draft);
+        return { accepted: true, state: norm.state, effects: norm.effects };
       },
 
-      /** Stop every timer this table owns. Call when the game ends. */
-      stop: function () { freezeTokens = {}; manualFreeze = false; timers.cancelAll(); return api; }
+      stepTimer: function (state, timerName, meta) {
+        if (typeof spec.onTimer !== 'function') {
+          return { accepted: false, why: 'no-timer-handler', state: state, effects: [] };
+        }
+        if (spec.timers) {
+          var active = core.timers(state);
+          if (!Object.prototype.hasOwnProperty.call(active, timerName)) {
+            return { accepted: false, why: 'not-armed', state: state, effects: [] };
+          }
+        }
+        var m = normalizeMeta(meta);
+        var draft = cloneJson(state);
+        var raw = spec.onTimer.length >= 2
+          ? spec.onTimer(draft, timerName, m)
+          : spec.onTimer({
+              state: draft, name: timerName,
+              hostId: m.hostId, teams: m.teams, screens: m.screens, now: m.now
+            });
+        var norm = normalizeStepOutput(raw, draft);
+        return { accepted: true, state: norm.state, effects: norm.effects };
+      },
+
+      stepScreensChange: function (state, count, meta) {
+        if (typeof spec.onScreensChange !== 'function') {
+          return { accepted: false, state: cloneJson(state), effects: [] };
+        }
+        var m = normalizeMeta(meta);
+        m.screens = count;
+        var draft = cloneJson(state);
+        var raw = spec.onScreensChange(draft, count, m);
+        var norm = normalizeStepOutput(raw, draft);
+        return { accepted: true, state: norm.state, effects: norm.effects };
+      },
+
+      publicView: function (state, meta) {
+        var m = normalizeMeta(meta);
+        return spec.publicView ? spec.publicView(state, m) : cloneJson(state);
+      },
+
+      privateView: function (state, playerId, meta) {
+        if (!spec.privateView) return null;
+        var m = normalizeMeta(meta);
+        var v = spec.privateView(state, playerId, m);
+        return v === undefined ? null : v;
+      },
+
+      terminal: function (state, meta) {
+        if (!spec.terminal) return null;
+        var m = normalizeMeta(meta);
+        return spec.terminal(state, m) || null;
+      },
+
+      mount: function (Table, ui) {
+        return FR.mountGame(core, Table, ui);
+      }
     };
 
-    // Publish the live table on the window. The headless harness looks for this to ask
-    // the game what's legal instead of guessing from rendered HTML; nothing else reads
-    // it, and a game never has to wire anything up to be fuzzable.
-    try { global.__frHostTable = api; } catch (e) {}
-    return api;
+    global.__frPureCore = core;
+    return core;
+  };
+
+  /* Effects: what a step wants FELT, addressed to whoever should feel it.
+   *   { to: 'all' | playerId | [playerIds] | 'screen', feel?, sound?, haptic?, …anything }
+   * mountGame delivers each effect with the messages that sync already sends — the
+   * public broadcast for 'all'/'screen', that player's private message for one player —
+   * so it arrives in order with the state it belongs to, exactly once, and a phone
+   * rebuilt from the history (a muted replay) never plays it again. Effects are never
+   * part of the state. */
+  function effectTo(eff) { return eff.to; }
+  function effectIsPublic(eff) { var to = effectTo(eff); return to === 'all' || to === 'screen'; }
+  function effectIsFor(eff, pid) {
+    var to = effectTo(eff);
+    return to === 'all' || to === pid || (Array.isArray(to) && to.indexOf(pid) !== -1);
+  }
+  function effectIsPersonal(eff, pid) {
+    var to = effectTo(eff);
+    return to === pid || (Array.isArray(to) && to.indexOf(pid) !== -1);
+  }
+
+  function isOnlyNowDiff(prev, next) {
+    if (!prev || !next || typeof prev !== 'object' || typeof next !== 'object') return false;
+    var ka = Object.keys(prev);
+    var kb = Object.keys(next);
+    if (ka.length !== kb.length) return false;
+    for (var i = 0; i < ka.length; i++) {
+      var k = ka[i];
+      if (!Object.prototype.hasOwnProperty.call(next, k)) return false;
+      if (k === 'now') continue;
+      if (!equalJson(prev[k], next[k])) return false;
+    }
+    return prev.now !== next.now;
+  }
+
+  FR.mountGame = function (core, Table, ui, opts) {
+    if (!core || !core.isPureCore) {
+      throw new Error('FR.mountGame requires a pure core created by FR.defineGame');
+    }
+    if (!Table) {
+      throw new Error('FR.mountGame requires a Table instance');
+    }
+    opts = opts || {};
+
+    var spec = core.spec;
+    var timers = opts.timers || FR.timers(opts.timerClock);
+    var usesClock = !!(spec.useClock || spec.clockStreamMs);
+    var hostClock = FR.clock(Table.isHost ? timers : null, opts.wallNow);
+    var clientClock = FR.clock(null, opts.wallNow);
+
+    var pubView = null;
+    var privView = null;
+    var seatedPlayers = Table.players;
+
+    /** Feel the effects addressed to this phone — never during a muted replay (a page
+     *  rebuilt from the history must not re-ring every bell of the game so far). With a
+     *  ui.onEffect the game decides how; without one, feel/sound/haptic just play. */
+    function playEffects(list) {
+      if (global.__frReplaying) return;
+      for (var i = 0; i < list.length; i++) {
+        var eff = list[i];
+        var mine = effectIsPersonal(eff, Table.me.id);
+        if (ui.onEffect) {
+          ui.onEffect(eff, { Table: Table, clock: clientClock, state: pubView, privateView: privView, mine: mine });
+          continue;
+        }
+        var opts = {}; if (eff.opts) for (var k in eff.opts) opts[k] = eff.opts[k];
+        if (opts.mine === undefined) opts.mine = mine;
+        if (eff.feel) Table.feel(eff.feel, opts);
+        if (eff.sound) Table.sound(eff.sound);
+        if (eff.haptic) Table.haptic(eff.haptic);
+      }
+    }
+
+    if (Table.isHost) {
+      var state = null;
+      var ended = false;
+      var rejected = [];
+      var refusedTotal = 0;
+      var lastPubJSON = null;
+      var lastPrivJSON = {};
+      var armedTimers = {};
+      var streamInterval = 0;
+      var myId = Table.me.id;
+
+      function currentMeta() {
+        return {
+          hostId: myId,
+          teams: Table.teams || null,
+          screens: Table.screens,
+          now: hostClock.now()
+        };
+      }
+
+      function recordRefusal(name, why) {
+        rejected.push({ intent: name, why: why });
+        refusedTotal++;
+        if (rejected.length > 50) rejected.shift();
+      }
+
+      /** The host's own share of a step's effects: saveState (host-only), and anything
+       *  addressed to the host's player, played on this phone. Not put on the wire here —
+       *  sync() carries the rest to the phones they're for. */
+      function hostEffects(effects) {
+        var wire = [];
+        for (var i = 0; i < effects.length; i++) {
+          var eff = effects[i];
+          if (Object.prototype.hasOwnProperty.call(eff, 'saveState')) {
+            Table.saveState(eff.saveState);
+            continue;
+          }
+          wire.push(eff);
+        }
+        return wire;
+      }
+
+      function armDeclarativeTimer(name, rec) {
+        armedTimers[name] = rec.key;
+        timers.after(name, rec.delayMs, function () {
+          delete armedTimers[name];
+          if (ended || !state) return;
+          var res = core.stepTimer(state, name, currentMeta());
+          if (!res.accepted) return;
+          state = res.state;
+          sync(false, hostEffects(res.effects));
+        });
+      }
+
+      function sync(forceBroadcast, effects) {
+        if (!state) return;
+        effects = effects || [];
+        var meta = currentMeta();
+        var hostPrivChanged = false;
+
+        // 1. Private views FIRST so runner.mjs's lastView ends on the public broadcast.
+        for (var i = 0; i < seatedPlayers.length; i++) {
+          var pid = seatedPlayers[i].id;
+          var priv = core.privateView(state, pid, meta);
+          var mine = pid === myId ? [] : effects.filter(function (e) { return effectIsPersonal(e, pid); });
+          var privJSON = JSON.stringify(priv);
+          var privChanged = (priv !== null || lastPrivJSON[pid] !== undefined) && privJSON !== lastPrivJSON[pid];
+          if (privChanged) {
+            lastPrivJSON[pid] = privJSON;
+            if (pid === myId) {
+              privView = cloneJson(priv);
+              hostPrivChanged = true;
+              if (ui.onPrivate) {
+                ui.onPrivate(privView, { clock: clientClock, state: pubView });
+              }
+            }
+          }
+          // A changed private view, or an effect for this player alone, goes to their
+          // phone only (an effect with an unchanged view carries the same view again).
+          if (pid !== myId && (privChanged || mine.length)) {
+            var pm = { t: 'private', p: cloneJson(priv) };
+            if (mine.length) pm.fx = cloneJson(mine);
+            Table.sendTo(pid, pm);
+          }
+        }
+
+        // 2. Public view SECOND.
+        var pub = core.publicView(state, meta);
+        var didRenderState = false;
+        if (pub !== null && pub !== undefined) {
+          var pubJSON = JSON.stringify(pub);
+          // A change to nothing but `now` is not news: a phone counts the clock on by
+          // itself, and broadcasting it would make WHETHER an intent reaches the wire
+          // depend on whether the host clock happened to tick first (a pause reorders
+          // that). The clock stream forces the re-sends a countdown needs.
+          var changed = pubJSON !== lastPubJSON && !(pubView !== null && isOnlyNowDiff(pubView, pub));
+          var everyone = effects.filter(effectIsPublic);
+          if (changed || forceBroadcast || everyone.length) {
+            var isTickOnly = pubView !== null && (pubJSON === lastPubJSON || isOnlyNowDiff(pubView, pub));
+            lastPubJSON = pubJSON;
+            var pubCopy = cloneJson(pub);
+            pubView = pubCopy;
+            var bm = { t: 'state', s: cloneJson(pub) };
+            if (everyone.length) bm.fx = cloneJson(everyone);
+            Table.broadcast(bm);
+            clientClock.see(pubView);
+            if (ui.onState) {
+              didRenderState = true;
+              ui.onState(pubView, privView, { clock: clientClock, isTickOnly: isTickOnly });
+            }
+          }
+        }
+        if (hostPrivChanged && !didRenderState && !ui.onPrivate && pubView !== null && ui.onState) {
+          didRenderState = true;
+          ui.onState(pubView, privView, { clock: clientClock, isTickOnly: false });
+        }
+        // The host's own player feels what is addressed to them — after the redraw, so
+        // an animation lands on the new screen.
+        playEffects(effects.filter(function (e) { return effectTo(e) !== 'screen' && effectIsFor(e, myId); }));
+
+        // 3. Terminal check THIRD.
+        var term = core.terminal(state, meta);
+        if (term && !ended) {
+          ended = true;
+          timers.cancelAll();
+          armedTimers = {};
+          streamInterval = 0;
+          Table.endGame(cloneJson(term));
+          if (!didRenderState && pubView !== null && ui.onState) {
+            ui.onState(pubView, privView, { clock: clientClock, isTickOnly: false });
+          }
+          if (ui.onEnd) {
+            ui.onEnd(cloneJson(term), { clock: clientClock, state: pubView, privateView: privView });
+          }
+          return;
+        }
+        if (ended) return;
+
+        // 4. Reconcile declarative timers.
+        var wanted = core.timers(state);
+        var armedNames = Object.keys(armedTimers);
+        for (var j = 0; j < armedNames.length; j++) {
+          var oldName = armedNames[j];
+          if (!Object.prototype.hasOwnProperty.call(wanted, oldName)) {
+            timers.cancel(oldName);
+            delete armedTimers[oldName];
+          }
+        }
+        var wantedNames = Object.keys(wanted);
+        for (var k = 0; k < wantedNames.length; k++) {
+          var wName = wantedNames[k];
+          var rec = wanted[wName];
+          if (armedTimers[wName] !== rec.key) {
+            armDeclarativeTimer(wName, rec);
+          }
+        }
+
+        // 5. Reconcile clockStreamMs.
+        var ms = spec.clockStreamMs ? (spec.clockStreamMs(state) || 0) : 0;
+        if (ms <= 0 && streamInterval > 0) {
+          timers.cancel('fr:clockStream');
+          streamInterval = 0;
+        } else if (ms > 0 && streamInterval !== ms) {
+          streamInterval = ms;
+          timers.every('fr:clockStream', ms, function () {
+            if (!ended) sync(true);
+          });
+        }
+      }
+
+      var hostBridge = {
+        get busy() { return !!(state && core.frozen(state)); },
+        get rejected() { return rejected.slice(); },
+        get refusedTotal() { return refusedTotal; },
+        /** The declarative timers the shell has armed: name -> key. For conformance tests. */
+        get armed() { return cloneJson(armedTimers); },
+        describe: function () { return core.describe(); },
+        legalMoves: function (pid) {
+          if (ended || !state) return [];
+          return core.legalMoves(state, pid, currentMeta());
+        },
+        getState: function () { return cloneJson(state); },
+        stop: function () {
+          ended = true;
+          timers.cancelAll();
+          armedTimers = {};
+          streamInterval = 0;
+          return hostBridge;
+        }
+      };
+
+      global.__frHostTable = hostBridge;
+      global.__frPureCore = core;
+
+      Table.onStart(function (players) {
+        seatedPlayers = players;
+        myId = Table.me.id;
+        if (usesClock) hostClock.start();
+        if (ui.onInit) ui.onInit({ clock: clientClock, Table: Table, players: seatedPlayers });
+        state = core.init(seatedPlayers, Table.seed, currentMeta());
+        sync(false);
+      });
+
+      Table.onMessage(function (from, msg) {
+        // A tap after the end is refused like any other — counted, so a control left
+        // live under the results screen shows up as the dead button it is.
+        if (ended) { recordRefusal(msg && msg.t, 'ended'); return; }
+        if (!state) return;
+        var res = core.stepIntent(state, from, msg, currentMeta());
+        if (!res.accepted) {
+          recordRefusal(msg && msg.t, res.why);
+          return;
+        }
+        state = res.state;
+        sync(false, hostEffects(res.effects));
+      });
+
+      Table.onScreensChange(function (count) {
+        if (ended || !state) return;
+        if (spec.onScreensChange) {
+          var res = core.stepScreensChange(state, count, currentMeta());
+          state = res.state;
+          sync(false, hostEffects(res.effects));
+          return;
+        }
+        sync(false);
+      });
+
+      return {
+        core: core,
+        timers: timers,
+        clock: clientClock,
+        hostClock: hostClock,
+        hostTable: hostBridge,
+        getState: hostBridge.getState,
+        getPublicView: function () { return cloneJson(pubView); },
+        getPrivateView: function () { return cloneJson(privView); },
+        stop: hostBridge.stop
+      };
+    }
+
+    // Client shell (!Table.isHost)
+    global.__frPureCore = core;
+
+    Table.onStart(function (players) {
+      seatedPlayers = players;
+      if (ui.onInit) ui.onInit({ clock: clientClock, Table: Table, players: seatedPlayers });
+      if (!pubView && ui.onWaiting) ui.onWaiting({ clock: clientClock, Table: Table, players: seatedPlayers });
+    });
+
+    Table.onMessage(function (_from, msg) {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.t === 'state') {
+        var nextPub = msg.s;
+        var isTickOnly = pubView !== null && isOnlyNowDiff(pubView, nextPub);
+        pubView = nextPub;
+        clientClock.see(pubView);
+        if (ui.onState) {
+          ui.onState(pubView, privView, { clock: clientClock, isTickOnly: isTickOnly });
+        }
+        if (msg.fx) playEffects(msg.fx.filter(function (e) { return effectTo(e) !== 'screen'; }));
+      } else if (msg.t === 'private') {
+        privView = msg.p;
+        if (ui.onPrivate) {
+          ui.onPrivate(privView, { clock: clientClock, state: pubView });
+        } else if (pubView !== null && ui.onState) {
+          ui.onState(pubView, privView, { clock: clientClock, isTickOnly: false });
+        }
+        if (msg.fx) playEffects(msg.fx);
+      }
+    });
+
+    return {
+      core: core,
+      timers: timers,
+      clock: clientClock,
+      hostClock: null,
+      hostTable: null,
+      getState: function () { return null; },
+      getPublicView: function () { return cloneJson(pubView); },
+      getPrivateView: function () { return cloneJson(privView); },
+      stop: function () { timers.cancelAll(); }
+    };
   };
 
   /* ------------------------------------------------------------------ */

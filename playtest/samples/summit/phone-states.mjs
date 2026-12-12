@@ -12,6 +12,7 @@ export default [
   {
     name: 'eight cards, all one route',
     as: 'p1', players: 2,
-    messages: [STATE, {"t": "hand", "hand": [{"c": "reef", "v": 0}, {"c": "reef", "v": 0}, {"c": "reef", "v": 2}, {"c": "reef", "v": 3}, {"c": "reef", "v": 5}, {"c": "reef", "v": 7}, {"c": "reef", "v": 9}, {"c": "reef", "v": 10}]}]
+    // FR.mountGame sends a phone its private view first, then the public state.
+    messages: [{"t": "private", "p": {"hand": [{"c": "reef", "v": 0}, {"c": "reef", "v": 0}, {"c": "reef", "v": 2}, {"c": "reef", "v": 3}, {"c": "reef", "v": 5}, {"c": "reef", "v": 7}, {"c": "reef", "v": 9}, {"c": "reef", "v": 10}]}}, STATE]
   }
 ];

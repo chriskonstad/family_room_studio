@@ -1,6 +1,6 @@
 function createGame(Table, root){
   const MY = Table.me.id;
-  let view = null, G = null;
+  let view = null;
   const esc = s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
   const PLCOLORS = ['#e0564b','#e0a52e','#43b06b','#4a90e0','#9b6ee0'];
 
@@ -13,83 +13,13 @@ function createGame(Table, root){
   let seenPlungers = null;   // plunger states at the previous render
   let seenTurn = null;       // whose turn it WAS — i.e. whoever just pressed
 
-  // ---------- host ----------
-  // FR owns turn order, elimination, the RNG and the timers.
-  const rng   = FR.rng(Table.seed);
-  const seats = FR.seats(Table.players.map(p => p.id));
-  const timer = FR.timers();
-  let table = null;
-
-  function initGame(players){
-    G = {order:players.map(p=>p.id), names:{}, emojis:{}, alive:{}, out:[],
-         phase:'playing', turn:0, banner:'', reveal:false};
-    players.forEach(p=>{G.names[p.id]=p.name; G.emojis[p.id]=p.emoji;});
-    seats.startRound();
-    newBank(true);
-  }
-  const aliveIds = ()=>seats.remaining;
-  const curId = ()=>seats.current;
-  function newBank(first){
-    G.plungers = [0,0,0,0,0];               // 0 unpressed · 1 safe · 2 boom
-    G.live = rng.int(5);
-    G.reveal = false;
-    G.banner = (first?'':'💣 New detonator armed — ') + G.names[curId()] + ', press a plunger';
-  }
-  function finish(){
-    timer.cancelAll();
-    G.phase='over';
-    const r = FR.standings.byElimination(seats, {
-      detail:(id,place)=>place===1 ? 'nerves of steel' : ('out #'+(seats.all.length-place+1))
-    });
-    Table.endGame({winnerId:r.winnerId, standings:r.standings.map((row,i)=>
-      Object.assign({}, row, {score: i===0 ? 'survived' : '💥'}))});
-  }
-  function publicState(){
-    const alive = {};
-    G.order.forEach(id => { alive[id] = seats.status(id) !== 'out'; });
-    return {phase:G.phase, banner:G.banner, turn:curId(), plungers:G.plungers.slice(),
-      live:G.reveal?G.live:-1, names:G.names, emojis:G.emojis, order:G.order, alive};
-  }
-  function syncAll(){ const s=publicState(); Table.broadcast({t:'state',s}); view=s; render(); }
-
-  if(Table.isHost){
-    Table.onStart(p=>{
-      initGame(p);
-      table = FR.host({
-        state:G, seats, timers:timer, hostId:MY,
-        phase:()=>G.phase,
-        publish:syncAll,
-        intents:{
-          // turn:true IS the out-of-turn guard — FR checks it before run() is reached.
-          // `options` enumerates the plungers still unpressed, so the harness can play
-          // this game with no DOM at all.
-          press: { turn:true, phase:'playing',
-                   options:()=> G.plungers.map((v,i)=>v===0?{i:i}:null).filter(Boolean),
-                   run:(ctx)=>{
-            const i = ctx.msg.i;
-            if (!(i >= 0 && i < 5) || G.plungers[i] !== 0) return;   // already pressed
-            if (i === G.live) {
-              G.plungers[i]=2; G.reveal=true;
-              seats.eliminate(ctx.from);
-              G.banner = '💥 ' + G.names[ctx.from] + ' hit the detonator!';
-              if (seats.settled) { timer.after('finish', 1500, finish); return; }
-              // Freeze the table while the blast is on screen, then rearm.
-              table.hold(2000, ()=>{ seats.next(); newBank(false); });
-            } else {
-              G.plungers[i]=1;
-              seats.next();
-              G.banner = G.names[curId()] + "'s turn — press a plunger";
-            }
-          } }
-        }
-      });
-      syncAll();
-    });
-    Table.onMessage((f,m)=>{ if(table) table.handle(f,m); });
-  } else {
-    Table.onStart(()=>{ view=null; render(); });
-    Table.onMessage((_f,m)=>{ if(m.t==='state'){ view=m.s; render(); } });
-  }
+  // ---------- rules: DETONATOR_CORE, below — pure, so harness/explore.mjs walks every state ----------
+  // The shell runs the core: it routes intents, arms the timers the core declares,
+  // sends each phone its views and ends the game when the core says it's over.
+  FR.mountGame(DETONATOR_CORE, Table, {
+    onWaiting: ()=>{ view=null; render(); },
+    onState: pub=>{ view=pub; render(); }
+  });
 
   // ---------- render ----------
   function render(){
@@ -137,4 +67,113 @@ function createGame(Table, root){
     root.querySelectorAll('[data-i]').forEach(b=>{ if(!b.disabled) b.onclick=()=>Table.send({t:'press',i:+b.dataset.i}); });
   }
   render();
+}
+
+/* ====================================================================== *
+ * THE DETONATOR — the rules, as a pure core.
+ *
+ * Plain data in, plain data out: no Table, no DOM, no clock. The seeded random
+ * stream lives IN the state (`rng`), so a state is everything there is — that is
+ * what lets harness/explore.mjs visit every state a table can reach.
+ *
+ * The live plunger (`live`) is in the state but never in the public view until it
+ * has been pressed: the whole game is that nobody knows which one it is.
+ *
+ * After a blast the table holds (`pending`, frozen) while the explosion is on
+ * screen: 'rearm' hands a fresh detonator to the next player in 2s; 'finish' ends
+ * the game in 1.5s once one player is left. The public phase stays 'playing'
+ * through the hold, exactly as the phones have always seen it.
+ * ====================================================================== */
+var DETONATOR_CORE = FR.defineGame({
+  id: 'detonator',
+
+  init: function (players, seed) {
+    var names = {}, emojis = {};
+    players.forEach(function (p) { names[p.id] = p.name; emojis[p.id] = p.emoji; });
+    var ids = players.map(function (p) { return p.id; });
+    var s = {
+      phase: 'playing', pending: null, order: ids, names: names, emojis: emojis,
+      seats: FR.pure.seats.startRound(FR.pure.seats.init(ids)),
+      plungers: [0, 0, 0, 0, 0], live: 0, reveal: false, banner: '', rng: seed >>> 0
+    };
+    return newBank(s, true);
+  },
+
+  phase: function (s) { return s.phase; },
+  seats: function (s) { return s.seats; },
+  // The blast is on screen: nobody presses anything until the next bank arms.
+  frozen: function (s) { return s.pending !== null; },
+
+  intents: {
+    // turn:true IS the out-of-turn guard. `options` enumerates the plungers still
+    // unpressed, and `when` refuses anything else, so no button is ever dead.
+    press: {
+      turn: true, phase: 'playing',
+      when: function (ctx) { var i = ctx.msg.i; return i >= 0 && i < 5 && ctx.state.plungers[i] === 0; },
+      options: function (ctx) {
+        return ctx.state.plungers.map(function (v, i) { return v === 0 ? { i: i } : null; }).filter(Boolean);
+      },
+      step: function (ctx) {
+        var s = ctx.state, i = ctx.msg.i;
+        if (i === s.live) {
+          s.plungers[i] = 2; s.reveal = true;
+          s.seats = FR.pure.seats.eliminate(s.seats, ctx.from);
+          s.banner = '💥 ' + s.names[ctx.from] + ' hit the detonator!';
+          s.pending = FR.pure.seats.settled(s.seats) ? 'finish' : 'rearm';
+        } else {
+          s.plungers[i] = 1;
+          s.seats = FR.pure.seats.next(s.seats);
+          s.banner = s.names[FR.pure.seats.current(s.seats)] + "'s turn — press a plunger";
+        }
+        return s;
+      }
+    }
+  },
+
+  timers: function (s) {
+    if (s.pending === 'rearm') return { rearm: 2000 };
+    if (s.pending === 'finish') return { finish: 1500 };
+    return {};
+  },
+
+  onTimer: function (ctx) {
+    var s = ctx.state;
+    if (ctx.name === 'rearm') {
+      s.pending = null;
+      s.seats = FR.pure.seats.next(s.seats);
+      return newBank(s, false);
+    }
+    if (ctx.name === 'finish') { s.pending = null; s.phase = 'over'; }
+    return s;
+  },
+
+  publicView: function (s) {
+    var alive = {};
+    s.order.forEach(function (id) { alive[id] = FR.pure.seats.status(s.seats, id) !== 'out'; });
+    return { phase: s.phase, banner: s.banner, turn: FR.pure.seats.current(s.seats),
+             plungers: s.plungers.slice(), live: s.reveal ? s.live : -1,
+             names: s.names, emojis: s.emojis, order: s.order, alive: alive };
+  },
+
+  terminal: function (s) {
+    if (s.phase !== 'over') return null;
+    var all = s.seats.order.length;
+    var r = FR.standings.byElimination(s.seats, {
+      detail: function (id, place) { return place === 1 ? 'nerves of steel' : ('out #' + (all - place + 1)); }
+    });
+    return { winnerId: r.winnerId, standings: r.standings.map(function (row, i) {
+      return Object.assign({}, row, { score: i === 0 ? 'survived' : '💥' });
+    }) };
+  }
+});
+
+/** Arm a fresh bank of five plungers, one of them live, for whoever's turn it is. */
+function newBank(s, first) {
+  var rng = FR.rng(s.rng);
+  s.plungers = [0, 0, 0, 0, 0];               // 0 unpressed · 1 safe · 2 boom
+  s.live = rng.int(5);
+  s.rng = rng.state();
+  s.reveal = false;
+  s.banner = (first ? '' : '💣 New detonator armed — ') + s.names[FR.pure.seats.current(s.seats)] + ', press a plunger';
+  return s;
 }

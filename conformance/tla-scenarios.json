@@ -1,0 +1,966 @@
+{
+  "description": "Shared TLA+-verified protocol conformance scenarios. Every scenario's state trajectory is checked by `warpspec conform --no-stutter` against tools/tla/*.tla AND replayed against Swift (TLAConformanceTests.swift) and JS (tools/tla/run-tla.mjs).",
+  "tableLink": [
+    {
+      "name": "tablelink-warm-drop-and-intent-resend",
+      "spec": "TableLink",
+      "players": [
+        "p1",
+        "p2"
+      ],
+      "outboxLimit": 2,
+      "initial": {
+        "hostGen": 1,
+        "hostLogCount": {
+          "p1": 0,
+          "p2": 0
+        },
+        "hostLastIntent": {
+          "p1": 0,
+          "p2": 0
+        },
+        "clientGen": {
+          "p1": 1,
+          "p2": 1
+        },
+        "clientLastApplied": {
+          "p1": 0,
+          "p2": 0
+        },
+        "clientNextIntent": {
+          "p1": 0,
+          "p2": 0
+        },
+        "connected": {
+          "p1": true,
+          "p2": true
+        }
+      },
+      "steps": [
+        {
+          "op": "HostRecord",
+          "player": "p1",
+          "expect": {
+            "hostGen": 1,
+            "hostLogCount": {
+              "p1": 1,
+              "p2": 0
+            },
+            "clientLastApplied": {
+              "p1": 0,
+              "p2": 0
+            },
+            "connected": {
+              "p1": true,
+              "p2": true
+            }
+          }
+        },
+        {
+          "op": "ClientDeliver",
+          "player": "p1",
+          "expectReplay": false,
+          "expect": {
+            "hostGen": 1,
+            "hostLogCount": {
+              "p1": 1,
+              "p2": 0
+            },
+            "clientLastApplied": {
+              "p1": 1,
+              "p2": 0
+            },
+            "connected": {
+              "p1": true,
+              "p2": true
+            }
+          }
+        },
+        {
+          "op": "ClientStamp",
+          "player": "p1",
+          "expect": {
+            "clientNextIntent": {
+              "p1": 1,
+              "p2": 0
+            },
+            "hostLastIntent": {
+              "p1": 0,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "HostAcceptIntent",
+          "player": "p1",
+          "expect": {
+            "clientNextIntent": {
+              "p1": 1,
+              "p2": 0
+            },
+            "hostLastIntent": {
+              "p1": 1,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "DropLink",
+          "player": "p1",
+          "expect": {
+            "connected": {
+              "p1": false,
+              "p2": true
+            }
+          }
+        },
+        {
+          "op": "HostRecord",
+          "player": "p1",
+          "expect": {
+            "hostLogCount": {
+              "p1": 2,
+              "p2": 0
+            },
+            "clientLastApplied": {
+              "p1": 1,
+              "p2": 0
+            },
+            "connected": {
+              "p1": false,
+              "p2": true
+            }
+          }
+        },
+        {
+          "op": "ClientStamp",
+          "player": "p1",
+          "expect": {
+            "clientNextIntent": {
+              "p1": 2,
+              "p2": 0
+            },
+            "hostLastIntent": {
+              "p1": 1,
+              "p2": 0
+            },
+            "connected": {
+              "p1": false,
+              "p2": true
+            }
+          }
+        },
+        {
+          "op": "WarmRejoin",
+          "player": "p1",
+          "expectCold": false,
+          "expect": {
+            "connected": {
+              "p1": true,
+              "p2": true
+            },
+            "clientLastApplied": {
+              "p1": 1,
+              "p2": 0
+            },
+            "hostLastIntent": {
+              "p1": 1,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "ClientDeliver",
+          "player": "p1",
+          "expectReplay": false,
+          "expect": {
+            "clientLastApplied": {
+              "p1": 2,
+              "p2": 0
+            },
+            "hostLogCount": {
+              "p1": 2,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "HostAcceptIntent",
+          "player": "p1",
+          "expect": {
+            "hostLastIntent": {
+              "p1": 2,
+              "p2": 0
+            },
+            "clientNextIntent": {
+              "p1": 2,
+              "p2": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "tablelink-cold-kill-and-rematch-sleep",
+      "spec": "TableLink",
+      "players": [
+        "p1",
+        "p2"
+      ],
+      "outboxLimit": 2,
+      "initial": {
+        "hostGen": 1,
+        "hostLogCount": {
+          "p1": 0,
+          "p2": 0
+        },
+        "hostLastIntent": {
+          "p1": 0,
+          "p2": 0
+        },
+        "clientGen": {
+          "p1": 1,
+          "p2": 1
+        },
+        "clientLastApplied": {
+          "p1": 0,
+          "p2": 0
+        },
+        "clientNextIntent": {
+          "p1": 0,
+          "p2": 0
+        },
+        "connected": {
+          "p1": true,
+          "p2": true
+        }
+      },
+      "steps": [
+        {
+          "op": "HostRecord",
+          "player": "p1",
+          "expect": {
+            "hostLogCount": {
+              "p1": 1,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "ClientDeliver",
+          "player": "p1",
+          "expectReplay": false,
+          "expect": {
+            "clientLastApplied": {
+              "p1": 1,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "ClientStamp",
+          "player": "p1",
+          "expect": {
+            "clientNextIntent": {
+              "p1": 1,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "HostAcceptIntent",
+          "player": "p1",
+          "expect": {
+            "hostLastIntent": {
+              "p1": 1,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "DropLink",
+          "player": "p1",
+          "expect": {
+            "connected": {
+              "p1": false,
+              "p2": true
+            }
+          }
+        },
+        {
+          "op": "ColdRejoin",
+          "player": "p1",
+          "expectCold": true,
+          "expect": {
+            "connected": {
+              "p1": true,
+              "p2": true
+            },
+            "hostLastIntent": {
+              "p1": 0,
+              "p2": 0
+            },
+            "clientLastApplied": {
+              "p1": 0,
+              "p2": 0
+            },
+            "clientNextIntent": {
+              "p1": 0,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "ClientDeliver",
+          "player": "p1",
+          "expectReplay": true,
+          "expect": {
+            "clientLastApplied": {
+              "p1": 1,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "ClientStamp",
+          "player": "p1",
+          "expect": {
+            "clientNextIntent": {
+              "p1": 1,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "HostAcceptIntent",
+          "player": "p1",
+          "expect": {
+            "hostLastIntent": {
+              "p1": 1,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "DropLink",
+          "player": "p2",
+          "expect": {
+            "connected": {
+              "p1": true,
+              "p2": false
+            }
+          }
+        },
+        {
+          "op": "NewGame",
+          "expect": {
+            "hostGen": 2,
+            "clientGen": {
+              "p1": 2,
+              "p2": 1
+            },
+            "hostLogCount": {
+              "p1": 0,
+              "p2": 0
+            },
+            "hostLastIntent": {
+              "p1": 0,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "HostRecord",
+          "player": "p2",
+          "expect": {
+            "hostLogCount": {
+              "p1": 0,
+              "p2": 1
+            }
+          }
+        },
+        {
+          "op": "WarmRejoin",
+          "player": "p2",
+          "expectCold": true,
+          "expect": {
+            "connected": {
+              "p1": true,
+              "p2": true
+            },
+            "clientGen": {
+              "p1": 2,
+              "p2": 2
+            },
+            "clientLastApplied": {
+              "p1": 0,
+              "p2": 0
+            }
+          }
+        },
+        {
+          "op": "ClientDeliver",
+          "player": "p2",
+          "expectReplay": true,
+          "expect": {
+            "clientLastApplied": {
+              "p1": 0,
+              "p2": 1
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "sessionProtocol": [
+    {
+      "name": "session-away-across-lobby-and-return",
+      "spec": "SessionProtocol",
+      "joiners": [
+        "p1",
+        "p2"
+      ],
+      "initialCached": {
+        "p1": [
+          "b1",
+          "b2"
+        ],
+        "p2": [
+          "b1",
+          "b2"
+        ]
+      },
+      "initial": {
+        "hostPhase": "lobby",
+        "hostBundle": "b1",
+        "hostGen": 0,
+        "hostHasResult": false,
+        "hostSelfAway": false,
+        "seated": [],
+        "waitingReason": {
+          "p1": "none",
+          "p2": "none"
+        },
+        "clientPhase": {
+          "p1": "browsing",
+          "p2": "browsing"
+        },
+        "clientSeat": {
+          "p1": "none",
+          "p2": "none"
+        },
+        "clientConn": {
+          "p1": "down",
+          "p2": "down"
+        },
+        "clientBg": {
+          "p1": false,
+          "p2": false
+        },
+        "clientCachedBundles": {
+          "p1": [
+            "b1",
+            "b2"
+          ],
+          "p2": [
+            "b1",
+            "b2"
+          ]
+        },
+        "screenState": "off",
+        "screenApproved": false
+      },
+      "steps": [
+        {
+          "op": "JoinLobby",
+          "player": "p1",
+          "expect": {
+            "seated": [
+              "p1"
+            ],
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "browsing"
+            },
+            "clientSeat": {
+              "p1": "p1",
+              "p2": "none"
+            },
+            "clientConn": {
+              "p1": "up",
+              "p2": "down"
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "ClientBackground",
+          "player": "p1",
+          "expect": {
+            "clientBg": {
+              "p1": true,
+              "p2": false
+            },
+            "waitingReason": {
+              "p1": "away",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "ClientForegroundAliveSocket",
+          "player": "p1",
+          "expect": {
+            "clientBg": {
+              "p1": false,
+              "p2": false
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "StartGame",
+          "expect": {
+            "hostPhase": "inGame",
+            "hostGen": 1,
+            "clientPhase": {
+              "p1": "inGame",
+              "p2": "browsing"
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "ClientBackground",
+          "player": "p1",
+          "expect": {
+            "clientBg": {
+              "p1": true,
+              "p2": false
+            },
+            "waitingReason": {
+              "p1": "away",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "HostReturnToLobby",
+          "expect": {
+            "hostPhase": "lobby",
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "browsing"
+            },
+            "waitingReason": {
+              "p1": "away",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "ClientForegroundAliveSocket",
+          "player": "p1",
+          "expect": {
+            "hostPhase": "lobby",
+            "clientBg": {
+              "p1": false,
+              "p2": false
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            },
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "browsing"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "session-bundle-fetch-pause-switch-and-stopwaiting",
+      "spec": "SessionProtocol",
+      "joiners": [
+        "p1",
+        "p2"
+      ],
+      "initialCached": {
+        "p1": [
+          "b2"
+        ],
+        "p2": [
+          "b1",
+          "b2"
+        ]
+      },
+      "initial": {
+        "hostPhase": "lobby",
+        "hostBundle": "b1",
+        "hostGen": 0,
+        "hostHasResult": false,
+        "hostSelfAway": false,
+        "seated": [],
+        "waitingReason": {
+          "p1": "none",
+          "p2": "none"
+        },
+        "clientPhase": {
+          "p1": "browsing",
+          "p2": "browsing"
+        },
+        "clientSeat": {
+          "p1": "none",
+          "p2": "none"
+        },
+        "clientConn": {
+          "p1": "down",
+          "p2": "down"
+        },
+        "clientBg": {
+          "p1": false,
+          "p2": false
+        },
+        "clientCachedBundles": {
+          "p1": [
+            "b2"
+          ],
+          "p2": [
+            "b1",
+            "b2"
+          ]
+        },
+        "screenState": "off",
+        "screenApproved": false
+      },
+      "steps": [
+        {
+          "op": "JoinLobby",
+          "player": "p1",
+          "expect": {
+            "seated": [
+              "p1"
+            ],
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "browsing"
+            },
+            "clientConn": {
+              "p1": "up",
+              "p2": "down"
+            }
+          }
+        },
+        {
+          "op": "JoinLobby",
+          "player": "p2",
+          "expect": {
+            "seated": [
+              "p1",
+              "p2"
+            ],
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "inLobby"
+            },
+            "clientConn": {
+              "p1": "up",
+              "p2": "up"
+            }
+          }
+        },
+        {
+          "op": "StartGame",
+          "expect": {
+            "hostPhase": "inGame",
+            "hostGen": 1,
+            "clientPhase": {
+              "p1": "fetchingBundle",
+              "p2": "inGame"
+            },
+            "waitingReason": {
+              "p1": "loading",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "CompleteBundleFetch",
+          "player": "p1",
+          "expect": {
+            "hostPhase": "inGame",
+            "clientPhase": {
+              "p1": "inGame",
+              "p2": "inGame"
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            },
+            "clientCachedBundles": {
+              "p1": [
+                "b1",
+                "b2"
+              ],
+              "p2": [
+                "b1",
+                "b2"
+              ]
+            }
+          }
+        },
+        {
+          "op": "ClientLeaveExplicit",
+          "player": "p2",
+          "expect": {
+            "hostPhase": "inGame",
+            "seated": [
+              "p1",
+              "p2"
+            ],
+            "clientPhase": {
+              "p1": "inGame",
+              "p2": "browsing"
+            },
+            "clientSeat": {
+              "p1": "p1",
+              "p2": "none"
+            },
+            "clientConn": {
+              "p1": "up",
+              "p2": "down"
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "left"
+            }
+          }
+        },
+        {
+          "op": "HostSwitchGame",
+          "bundle": "b2",
+          "expect": {
+            "hostPhase": "lobby",
+            "hostBundle": "b2",
+            "seated": [
+              "p1"
+            ],
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            },
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "browsing"
+            }
+          }
+        },
+        {
+          "op": "ClientBackground",
+          "player": "p1",
+          "expect": {
+            "clientBg": {
+              "p1": true,
+              "p2": false
+            },
+            "waitingReason": {
+              "p1": "away",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "HostStopWaiting",
+          "expect": {
+            "hostPhase": "lobby",
+            "seated": [],
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            },
+            "clientConn": {
+              "p1": "down",
+              "p2": "down"
+            },
+            "clientSeat": {
+              "p1": "none",
+              "p2": "none"
+            },
+            "clientPhase": {
+              "p1": "ended",
+              "p2": "browsing"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "session-bundle-fetch-fails",
+      "spec": "SessionProtocol",
+      "joiners": [
+        "p1",
+        "p2"
+      ],
+      "initialCached": {
+        "p1": [
+          "b2"
+        ],
+        "p2": [
+          "b1",
+          "b2"
+        ]
+      },
+      "initial": {
+        "hostPhase": "lobby",
+        "hostBundle": "b1",
+        "hostGen": 0,
+        "hostHasResult": false,
+        "hostSelfAway": false,
+        "seated": [],
+        "waitingReason": {
+          "p1": "none",
+          "p2": "none"
+        },
+        "clientPhase": {
+          "p1": "browsing",
+          "p2": "browsing"
+        },
+        "clientSeat": {
+          "p1": "none",
+          "p2": "none"
+        },
+        "clientConn": {
+          "p1": "down",
+          "p2": "down"
+        },
+        "clientBg": {
+          "p1": false,
+          "p2": false
+        },
+        "clientCachedBundles": {
+          "p1": [
+            "b2"
+          ],
+          "p2": [
+            "b1",
+            "b2"
+          ]
+        },
+        "screenState": "off",
+        "screenApproved": false
+      },
+      "steps": [
+        {
+          "op": "JoinLobby",
+          "player": "p1",
+          "expect": {
+            "seated": [
+              "p1"
+            ],
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "browsing"
+            },
+            "clientConn": {
+              "p1": "up",
+              "p2": "down"
+            }
+          }
+        },
+        {
+          "op": "JoinLobby",
+          "player": "p2",
+          "expect": {
+            "seated": [
+              "p1",
+              "p2"
+            ],
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "inLobby"
+            },
+            "clientConn": {
+              "p1": "up",
+              "p2": "up"
+            }
+          }
+        },
+        {
+          "op": "StartGame",
+          "expect": {
+            "hostPhase": "inGame",
+            "hostGen": 1,
+            "clientPhase": {
+              "p1": "fetchingBundle",
+              "p2": "inGame"
+            },
+            "waitingReason": {
+              "p1": "loading",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "FailBundleFetch",
+          "player": "p1",
+          "expect": {
+            "hostPhase": "inGame",
+            "seated": [
+              "p1",
+              "p2"
+            ],
+            "clientPhase": {
+              "p1": "ended",
+              "p2": "inGame"
+            },
+            "clientConn": {
+              "p1": "down",
+              "p2": "up"
+            },
+            "clientSeat": {
+              "p1": "p1",
+              "p2": "p2"
+            },
+            "waitingReason": {
+              "p1": "lost",
+              "p2": "none"
+            },
+            "clientCachedBundles": {
+              "p1": [
+                "b2"
+              ],
+              "p2": [
+                "b1",
+                "b2"
+              ]
+            }
+          }
+        },
+        {
+          "op": "HostReturnToLobby",
+          "expect": {
+            "hostPhase": "lobby",
+            "clientPhase": {
+              "p1": "ended",
+              "p2": "inLobby"
+            },
+            "waitingReason": {
+              "p1": "lost",
+              "p2": "none"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -33,53 +33,10 @@ function createGame(Table, root) {
   const MY = Table.me.id;
   const R = SCRAMBLE_RULES;
 
-  const ROUNDS = 3;
-  const READY_SECONDS = 3;
-  const PLAY_SECONDS = 90;
-  /* The reveal's pacing. It used to be a flat 420ms a word, which read the whole
-   * round out at the same speed whether it was a shared three-letter word or the
-   * eight-letter one person saw alone — the scoring went past before anybody
-   * could react to it.
-   *
-   * The running order already climbs (shared short, shared long, then the
-   * uniques short to long), so the pacing climbs with it: the bulk goes briskly,
-   * a word only one person found is given room, and there is a real beat at the
-   * turn where the shared words run out and the uniques begin. The biggest jump
-   * on the board is the last one, and now it lands rather than flickers. */
-  const REVEAL_SHARED_MS = 520;      // the bulk, where nobody's score moves much
-  const REVEAL_UNIQUE_MS = 900;      // one person saw this
-  const REVEAL_PER_LETTER_MS = 70;   // and a long one hangs a little longer
-  const REVEAL_THEME_MS = 220;       // an occasion word pays double; let it register
-  const REVEAL_TURN_MS = 1100;       // the beat before the uniques start
-  /* ...all of which is a SHAPE, not a duration. Played out literally, a busy
-   * five-player round reads for 55 seconds — longer than the round itself, which
-   * is its own kind of wrong. So the weights above are relative, and the whole
-   * reveal is fitted into a budget: a long round compresses and keeps its shape,
-   * a short one is left alone (the scale never stretches). The floor stops a
-   * forty-word round from becoming a flicker. */
-  const REVEAL_BUDGET_MS = 30000;
-  const REVEAL_MIN_MS = 260;
-  const AFTER_REVEAL_SECONDS = 6;    // a beat to read the final board before the next grid
-  /* A grid with nothing in it is a dead round nobody can do anything about, so a
-   * dud is re-rolled rather than handed over. Every roll comes off the same seeded
-   * stream, so the re-roll replays exactly like everything else. */
-  const MIN_WORDS_ON_GRID = 60;
-  const MAX_ROLLS = 8;
-
   /* How far out from a tile's middle, as a fraction of the tile, a corner stops
    * answering. The live zone is everything EXCEPT where both axes exceed this —
    * a cross. See cellUnder: 0.20 measured best against synthetic finger paths. */
   const DEAD_CORNER = 0.20;
-
-  /* How many theme words to plant per board, and how many planted boards to
-   * build and compare. Six is where planting stops improving: the dice only carry
-   * so many of a theme's letters at once (there is exactly one `b` among the
-   * sixteen), so asking for ten gets the same six. What DOES help is choice —
-   * building twelve boards and keeping the most themed one took the average from
-   * about six theme words a board to about ten, and the worst board from three to
-   * seven (40 seeds each, 1.7). Twelve solves is ~20ms on the host, once a round. */
-  const THEME_WORDS_WANTED = 6;
-  const PLANT_TRIES = 12;
 
   const WHY = {
     letters: 'letters only',
@@ -100,391 +57,28 @@ function createGame(Table, root) {
     try { if (Table.feel) Table.feel(event, opts || {}); } catch (e) {}
   }
 
-  /* ------------------------------------------------------------------ host --- */
+  /* ---------------------------------------------------------------- rules --- */
 
-  const rng = FR.rng(Table.seed);
-  const timer = FR.timers();
-  let G = null;
-  let found = {};        // playerId -> [word]  — HOST ONLY, private until the reveal
-  let pending = [];      // HOST ONLY — the scored rows, handed out one at a time
-  let revealPlan = [];   // HOST ONLY — how long to hold before each of those rows
-  let solution = [];     // HOST ONLY — every word on the grid, for the "were there" count
-  let table = null;
-  let ended = false;
-
-  function initGame(players) {
-    G = {
-      /* The table picks an occasion before the first grid. It is one tap and the
-       * host makes it, so it costs a party nothing and it is the difference
-       * between a word game and a word game AT a baby shower. */
-      phase: 'setup', round: 0, rounds: ROUNDS,
-      theme: 'none',
-      seats: players.map(p => p.id),
-      names: {}, emojis: {}, totals: {}, counts: {}, done: {}, roundHistory: {},
-      grid: [], possible: 0, themeOnGrid: 0, secondsLeft: READY_SECONDS,
-      rows: null, points: null, revealed: 0, totalRows: 0
-    };
-    // G.seats is the roster FR.host refuses strangers against. It is set once: the
-    // shell keeps everyone seated for the whole game (a dropped phone pauses the
-    // table; it never leaves it).
-    players.forEach(p => {
-      G.names[p.id] = p.name; G.emojis[p.id] = p.emoji;
-      G.totals[p.id] = 0; G.roundHistory[p.id] = [];
-    });
-    rollGrid();                       // and every seat's word count and "done" with it
-  }
-
-  /**
-   * Roll a grid worth playing, and under a theme, one worth playing THAT theme on.
-   *
-   * Sixteen dice do not care what day it is: a Christmas grid with no Christmas
-   * word on it is a theme in name only, and a table would notice by the end of
-   * round one. So a themed game keeps rolling and takes the grid that offers the
-   * most theme words, with the playable-grid floor still the thing that decides
-   * when a roll is good enough to stop early.
-   *
-   * Counting theme words is cheap — a hundred `placeable` calls against a list,
-   * not another pass over the dictionary — so this costs one extra solve per
-   * extra roll and nothing else. Every roll comes off the seeded stream, so the
-   * grid the table gets is still a pure function of the seed.
-   */
-  function rollGrid() {
-    const themed = G.theme && G.theme !== 'none';
-    let best = null;
-
-    const consider = (grid) => {
-      const words = R.solve(grid, G.theme);
-      const hits = themed ? R.themeHits(grid, G.theme) : 0;
-      const cand = { grid, words, hits, ok: words.length >= MIN_WORDS_ON_GRID };
-      if (!best || better(cand, best)) best = cand;
-      return cand.ok;
-    };
-
-    /* A themed grid is BUILT, not hoped for. Re-rolling found an average of two
-     * baby words on a board of 143 — the occasion was a scoring rule and a
-     * colour scheme and nothing you could see in the letters. Planting puts the
-     * words in and then lets the dice fill the rest. Every planted board is
-     * built and the most themed playable one kept (see PLANT_TRIES); the
-     * playability floor still decides whether a grid is good enough to keep,
-     * and if no planted board passes it the round falls through to a roll. */
-    if (themed) {
-      for (let i = 0; i < PLANT_TRIES; i++) {
-        const made = R.plant(G.theme, rng, THEME_WORDS_WANTED);
-        if (!made) break;
-        consider(made.grid);
-      }
-    }
-    if (!best || !best.ok) {
-      for (let i = 0; i < MAX_ROLLS; i++) if (consider(R.roll(rng))) break;
-    }
-
-    G.grid = best.grid;
-    solution = best.words;
-    G.possible = best.words.length;
-    G.themeOnGrid = best.hits;
-    found = {};
-    G.seats.forEach(id => { G.counts[id] = 0; G.done[id] = false; });
-  }
-
-  /** A playable grid beats an unplayable one; after that, more theme words wins. */
-  function better(a, b) {
-    if (a.ok !== b.ok) return a.ok;
-    if (a.hits !== b.hits) return a.hits > b.hits;
-    return a.words.length > b.words.length;
-  }
-
-  /** Accept or refuse one word. The word itself never travels back. */
-  function submit(id, msg) {
-    const typed = String(msg && msg.w != null ? msg.w : '').toLowerCase().replace(/[^a-z]/g, '');
-    const list = found[id] || (found[id] = []);
-    let why = R.check(G.grid, typed, G.theme);
-    if (!why && list.indexOf(typed) !== -1) why = 'already';
-    if (!why) {
-      list.push(typed);
-      G.counts[id] = list.length;
-    }
-    // No points in here. Nobody learns their score mid-round, including from
-    // their own phone adding numbers up quietly.
-    sendPrivate(id, { n: msg && msg.n, why: why || null });
-  }
-
-  function sendPrivate(id, ack) {
-    const payload = { t: 'mine', words: (found[id] || []).slice(), ack: ack || null };
-    if (id === MY) { privy = payload; return; }     // the host is a player too
-    Table.sendTo(id, payload);
-  }
-
-  function everyoneDone() {
-    return G.seats.length > 0 && G.seats.every(id => G.done[id]);
-  }
-
-  /** Lock the occasion in and roll the first grid for it. */
-  function chooseTheme(key) {
-    if (G.phase !== 'setup') return;
-    G.theme = R.themeOf(key);
-    rollGrid();                       // the first grid is chosen FOR the theme
-    G.phase = 'ready';
-    G.secondsLeft = READY_SECONDS;
-  }
-
-  function beginRound() {
-    G.phase = 'round';
-    G.secondsLeft = PLAY_SECONDS;
-  }
-
-  /* The reveal. Points land on the board one word at a time rather than all at
-   * once, because watching it climb IS the scoring. The host drives it so every
-   * screen and every phone is on the same word. */
-  function endRound() {
-    const result = R.tally(found, G.theme);
-    pending = result.rows;
-    G.revealed = 0;
-    G.totalRows = pending.length;
-    G.points = {};
-    G.seats.forEach(id => { G.points[id] = 0; });
-    G.phase = 'tally';
-    G.secondsLeft = AFTER_REVEAL_SECONDS;
-    // Everything is public now — including each player's own list, which is the
-    // reveal. Send it once more so a phone can mark off what it had.
-    G.seats.forEach(id => sendPrivate(id, null));
-    planReveal();
-    scheduleReveal();
-  }
-
-  /** What a word is WORTH in time, before the budget is applied. */
-  function revealWeight(row, at) {
-    var ms = row.dup ? REVEAL_SHARED_MS : REVEAL_UNIQUE_MS;
-    ms += Math.max(0, row.w.length - 3) * REVEAL_PER_LETTER_MS;
-    if (row.theme) ms += REVEAL_THEME_MS;
-    // The turn: the first word nobody else found. Everything after this is
-    // somebody pulling ahead, so the room gets a moment to notice it starting.
-    if (!row.dup && at > 0 && pending[at - 1] && pending[at - 1].dup) ms += REVEAL_TURN_MS;
-    return ms;
-  }
-
-  /** Fit the whole running order into the budget, keeping its shape. */
-  function planReveal() {
-    const raw = pending.map(revealWeight);
-    const total = raw.reduce((a, b) => a + b, 0);
-    const scale = total > REVEAL_BUDGET_MS ? REVEAL_BUDGET_MS / total : 1;
-    revealPlan = raw.map(ms => Math.max(REVEAL_MIN_MS, Math.round(ms * scale)));
-  }
-
-  /* Self-scheduling rather than a fixed interval, because every word now waits a
-   * different amount of time. */
-  function scheduleReveal() {
-    const at = G.revealed;
-    const next = pending[at];
-    if (!next) { timer.cancel('reveal'); return; }
-    timer.after('reveal', revealPlan[at] || REVEAL_MIN_MS, () => {
-      revealNext();
-      syncAll();
-      scheduleReveal();
-    });
-  }
-
-  function revealNext() {
-    if (G.revealed >= pending.length) { timer.cancel('reveal'); return false; }
-    const row = pending[G.revealed++];
-    for (const id of row.by) {
-      G.points[id] += row.value;
-      G.totals[id] = (G.totals[id] || 0) + row.value;
-    }
-    if (G.revealed >= pending.length) timer.cancel('reveal');
-    return true;
-  }
-
-  /** Skip to the end of the reveal with every point still awarded. */
-  function revealAll() {
-    timer.cancel('reveal');            // nothing left to land on its own
-    while (revealNext()) { /* keep going */ }
-  }
-
-  function recordRoundHistory() {
-    if (!G.points) return;
-    G.seats.forEach(id => {
-      if ((G.roundHistory[id] || []).length <= G.round) {
-        (G.roundHistory[id] || (G.roundHistory[id] = [])).push(G.points[id] || 0);
-      }
-    });
-  }
-
-  function nextRound() {
-    revealAll();                        // never advance past unawarded points
-    recordRoundHistory();
-    if (G.round + 1 >= ROUNDS) return finish();
-    G.round++;
-    G.rows = null; G.points = null; G.revealed = 0; G.totalRows = 0;
-    rollGrid();
-    G.seats.forEach(id => sendPrivate(id, null));
-    G.phase = 'ready';
-    G.secondsLeft = READY_SECONDS;
-  }
-
-  function finish() {
-    if (ended) return;
-    ended = true;
-    recordRoundHistory();
-    G.phase = 'gameOver';
-    timer.cancelAll();                 // nothing ticks under the results screen
-    const scores = {};
-    G.seats.forEach(id => { scores[id] = G.totals[id] || 0; });
-    const result = FR.standings.byScore(scores, {
-      detail: (id, n) => {
-        const hist = G.roundHistory[id] || [];
-        return hist.length > 1
-          ? hist.map((p, idx) => 'R' + (idx + 1) + ' +' + p).join(' · ')
-          : n + (n === 1 ? ' point' : ' points');
-      }
-    });
-    syncAll();
-    Table.endGame({
-      winnerId: result.winnerId,
-      title: (G.names[result.winnerId] || 'Nobody') + ' saw the most',
-      standings: result.standings
-    });
-  }
-
-  /* One clock for the whole game. It is an FR timer, so it freezes when the table
-   * pauses — a wall-clock deadline would eat the round while somebody reconnects. */
-  function startClock() {
-    timer.every('clock', 1000, () => {
-      if (!G || G.phase === 'gameOver') return;
-      // While words are still being read out, the clock waits: the reveal is not
-      // on a deadline and a long round must not be cut off mid-sentence.
-      if (G.phase === 'tally' && G.revealed < G.totalRows) return;
-      G.secondsLeft = Math.max(0, G.secondsLeft - 1);
-      if (G.secondsLeft <= 0) {
-        if (G.phase === 'ready') beginRound();
-        else if (G.phase === 'round') endRound();
-        else if (G.phase === 'tally') nextRound();
-      }
-      syncAll();
-    });
-  }
-
-  function buildTable() {
-    return FR.host({
-      state: G, timers: timer, hostId: MY,
-      players: G.seats,
-      phase: () => G.phase,
-      publish: syncAll,
-      intents: {
-        /* A traced word: playable, never enumerable. The bundle's bot.mjs supplies
-         * it, using the same rules.js the host validates with. */
-        word: {
-          hidden: true, phase: 'round',
-          when: (ctx) => !G.done[ctx.from],
-          run: (ctx) => submit(ctx.from, ctx.msg)
-        },
-        /* "I'm out of ideas." Everyone done ends the round early — nobody wants to
-         * sit out the last thirty seconds of a grid they've finished with. */
-        done: {
-          phase: 'round',
-          when: (ctx) => !G.done[ctx.from],
-          run: (ctx) => { G.done[ctx.from] = true; if (everyoneDone()) endRound(); }
-        },
-        /* Only once the whole round has been read out. This used to be
-         * accepted mid-reveal, and every phone shows the button, so the first
-         * person to tap it jumped the room past words still being counted — a
-         * playtest saw the score readout stop and the next grid start. Points
-         * were never lost (nextRound awards them all), but the reading was. */
-        next: {
-          phase: 'tally',
-          when: () => G.revealed >= G.totalRows,
-          run: () => nextRound()
-        },
-        /* The occasion. Host-only — it is the host's party — but declared with
-         * `options` so the headless bots pick one too and every theme's scoring
-         * gets played rather than merely unit-tested. */
-        theme: {
-          phase: 'setup',
-          when: (ctx) => ctx.from === MY,
-          options: () => R.THEME_KEYS.map((k) => ({ k: k })),
-          run: (ctx) => chooseTheme(ctx.msg && ctx.msg.k)
-        }
-      }
-    });
-  }
-
-  function publicState() {
-    /* Scores exist only once the round is over. Hiding them in the UI would be a
-     * promise; leaving them out of the broadcast is the thing itself — there is
-     * nothing on any phone, or any screen, to read them off. */
-    const scored = G.phase === 'tally' || G.phase === 'gameOver';
-    return {
-      phase: G.phase, round: G.round, rounds: G.rounds,
-      names: { ...G.names }, emojis: { ...G.emojis },
-      seats: G.seats.slice(),
-      counts: { ...G.counts }, done: { ...G.done },
-      // The grid is public — it is the thing everyone is looking at.
-      grid: G.grid.slice(), possible: G.possible,
-      /* The screen runs screen.js ALONE — no rules.js, no dictionary — so a
-       * theme's name and emoji travel with the state rather than being looked
-       * up. A screen that had to import the rules to render a label would be a
-       * second copy of the rules on a device that cannot run them. */
-      theme: G.theme, themeOnGrid: G.themeOnGrid,
-      themeName: R.THEMES[G.theme].name,
-      themeEmoji: R.THEMES[G.theme].emoji,
-      /* ...and so do its colours, for the same reason. A phone could look the
-       * palette up in rules.js and does; the screen has no rules.js to look in. */
-      palette: { ...R.THEMES[G.theme].palette },
-      themeBonus: R.THEME_BONUS,
-      themeChoices: G.phase === 'setup'
-        ? R.THEME_KEYS.map((k) => ({
-            k: k, name: R.THEMES[k].name, emoji: R.THEMES[k].emoji,
-            // The TV shows the choice in its own colours, so each option carries
-            // them; they go away with the picker, one phase later.
-            palette: { ...R.THEMES[k].palette }
-          }))
-        : null,
-      secondsLeft: G.secondsLeft,
-      totals: scored ? { ...G.totals } : null,
-      // Only the words already read out. The rest are still somebody's secret.
-      rows: scored ? pending.slice(0, G.revealed) : null,
-      points: scored ? { ...G.points } : null,
-      revealed: scored ? G.revealed : 0,
-      totalRows: scored ? G.totalRows : 0,
-      unique: R.UNIQUE
-    };
-  }
-
-  function syncAll() {
-    if (!G) return;
-    const s = publicState();
-    Table.broadcast({ t: 'state', s });
-    view = s;
-    render();
-  }
-
-  /* ---------------------------------------------------------------- wiring --- */
-
-  if (Table.isHost) {
-    Table.onStart(players => {
-      initGame(players);
-      table = buildTable();
-      startClock();
-      syncAll();
-    });
-    Table.onMessage((from, msg) => { if (table) table.handle(from, msg); });
-  } else {
-    Table.onStart(() => { view = null; render(); });
-    Table.onMessage((_from, msg) => {
-      if (!msg) return;
-      if (msg.t === 'state') { view = msg.s; render(); }
-      else if (msg.t === 'mine') { privy = msg; render(); }
-    });
-  }
+  /* SCRAMBLE_CORE, below — pure, so harness/explore.mjs walks its states. The shell
+   * routes intents, arms the timers the core declares, sends each phone its own
+   * words privately and the public state to everyone, and ends the game when the
+   * core says it is over. The host is a player too: its own taps go through
+   * Table.send like everybody else's. */
+  FR.mountGame(SCRAMBLE_CORE, Table, {
+    onWaiting: () => { view = null; render(); },
+    onPrivate: (p) => {
+      privy = { words: (p && p.words) || [], ack: (p && p.ack) || null };
+      render();
+    },
+    onState: (pub) => { view = pub; render(); }
+  });
 
   /* ------------------------------------------------------------------- ui --- */
 
   const esc = (s) => String(s == null ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-  function send(msg) {
-    if (Table.isHost) { if (table) table.handle(MY, msg); }
-    else Table.send(msg);
-  }
+  function send(msg) { Table.send(msg); }
 
   function clock(seconds) {
     const s = Math.max(0, seconds | 0);
@@ -978,3 +572,400 @@ function createGame(Table, root) {
 
   render();
 }
+
+/* ====================================================================== *
+ * SCRAMBLE — the rules, as a pure core.
+ *
+ * Every function below takes plain data and returns plain data: no Table, no DOM,
+ * no clock. The seeded stream that rolls the dice is carried IN the state (`rng`),
+ * so a state is everything and harness/explore.mjs can walk it.
+ *
+ * The dictionary is NOT in the state. It is a constant (dict.js + rules.js, loaded
+ * beside this file), consulted by R.check / R.solve / R.tally; the state holds only
+ * the grid, what each player has banked, and the round's scored rows. That keeps a
+ * state a few hundred bytes, which matters: the shell and the explorer copy it on
+ * every step. Nor is the grid's full solution kept — only how many words it holds.
+ *
+ * PRIVACY. `found` is in the state, but the public view never carries it: each
+ * player's own list goes out through privateView to that player alone, and during
+ * the reveal the public view carries only the rows already read out.
+ *
+ * Time is declared, not scheduled. One `clock` ticks the seconds of the ready
+ * count, the round and the pause after the reveal; it is keyed on its name, so an
+ * intent that changes the phase (everyone done, Next) leaves it running on its
+ * beat exactly as the old `every` timer did. While the words are being read out the
+ * clock is not running at all — the reveal is not on a deadline — and `reveal`
+ * reads the next row after that row's own hold.
+ * ====================================================================== */
+var SCRAMBLE_CORE = (function () {
+  var R = SCRAMBLE_RULES;
+
+  var ROUNDS = 3;
+  var READY_SECONDS = 3;
+  var PLAY_SECONDS = 90;
+  /* The reveal's pacing. It used to be a flat 420ms a word, which read the whole
+   * round out at the same speed whether it was a shared three-letter word or the
+   * eight-letter one person saw alone — the scoring went past before anybody
+   * could react to it.
+   *
+   * The running order already climbs (shared short, shared long, then the
+   * uniques short to long), so the pacing climbs with it: the bulk goes briskly,
+   * a word only one person found is given room, and there is a real beat at the
+   * turn where the shared words run out and the uniques begin. The biggest jump
+   * on the board is the last one, and now it lands rather than flickers. */
+  var REVEAL_SHARED_MS = 520;      // the bulk, where nobody's score moves much
+  var REVEAL_UNIQUE_MS = 900;      // one person saw this
+  var REVEAL_PER_LETTER_MS = 70;   // and a long one hangs a little longer
+  var REVEAL_THEME_MS = 220;       // an occasion word pays double; let it register
+  var REVEAL_TURN_MS = 1100;       // the beat before the uniques start
+  /* ...all of which is a SHAPE, not a duration. Played out literally, a busy
+   * five-player round reads for 55 seconds — longer than the round itself, which
+   * is its own kind of wrong. So the weights above are relative, and the whole
+   * reveal is fitted into a budget: a long round compresses and keeps its shape,
+   * a short one is left alone (the scale never stretches). The floor stops a
+   * forty-word round from becoming a flicker. */
+  var REVEAL_BUDGET_MS = 30000;
+  var REVEAL_MIN_MS = 260;
+  var AFTER_REVEAL_SECONDS = 6;    // a beat to read the final board before the next grid
+  /* A grid with nothing in it is a dead round nobody can do anything about, so a
+   * dud is re-rolled rather than handed over. Every roll comes off the same seeded
+   * stream, so the re-roll replays exactly like everything else. */
+  var MIN_WORDS_ON_GRID = 60;
+  var MAX_ROLLS = 8;
+  /* How many theme words to plant per board, and how many planted boards to
+   * build and compare. Six is where planting stops improving: the dice only carry
+   * so many of a theme's letters at once (there is exactly one `b` among the
+   * sixteen), so asking for ten gets the same six. What DOES help is choice —
+   * building twelve boards and keeping the most themed one took the average from
+   * about six theme words a board to about ten, and the worst board from three to
+   * seven (40 seeds each, 1.7). Twelve solves is ~20ms on the host, once a round. */
+  var THEME_WORDS_WANTED = 6;
+  var PLANT_TRIES = 12;
+
+  /**
+   * Roll a grid worth playing, and under a theme, one worth playing THAT theme on.
+   *
+   * Sixteen dice do not care what day it is: a Christmas grid with no Christmas
+   * word on it is a theme in name only. A themed grid is BUILT, not hoped for —
+   * planting puts the words in and the dice fill the rest; every planted board is
+   * built and the most themed playable one kept (see PLANT_TRIES). The
+   * playability floor still decides whether a grid is good enough to keep, and if
+   * no planted board passes it the round falls through to a roll.
+   *
+   * A pure function of the occasion and the stream's position: it returns where
+   * the stream ended up, and the caller carries that forward in the state.
+   */
+  function buildGrid(theme, seed) {
+    var themed = theme && theme !== 'none';
+    var rng = FR.rng(seed);
+    var best = null;
+
+    function consider(grid) {
+      var words = R.solve(grid, theme);
+      var hits = themed ? R.themeHits(grid, theme) : 0;
+      var cand = { grid: grid, words: words.length, hits: hits, ok: words.length >= MIN_WORDS_ON_GRID };
+      if (!best || better(cand, best)) best = cand;
+      return cand.ok;
+    }
+
+    if (themed) {
+      for (var i = 0; i < PLANT_TRIES; i++) {
+        var made = R.plant(theme, rng, THEME_WORDS_WANTED);
+        if (!made) break;
+        consider(made.grid);
+      }
+    }
+    if (!best || !best.ok) {
+      for (var j = 0; j < MAX_ROLLS; j++) if (consider(R.roll(rng))) break;
+    }
+    return { grid: best.grid, possible: best.words, hits: best.hits, rng: rng.state() };
+  }
+
+  /* Building a themed board is a dozen solves (~20ms). The host does it once a
+   * round; the explorer reaches the same (theme, stream position) from thousands
+   * of states that differ only in who found what. buildGrid is a pure function of
+   * those two numbers, so its answer is memoised — a handful of entries, never
+   * part of any state, and it cannot change what any call returns. */
+  var built = [];
+  function gridFor(theme, seed) {
+    var key = theme + ':' + seed;
+    for (var i = 0; i < built.length; i++) if (built[i].key === key) return built[i].value;
+    var value = buildGrid(theme, seed);
+    built.unshift({ key: key, value: value });
+    if (built.length > 32) built.pop();
+    return value;
+  }
+
+  /** The next grid, off the stream in the state. Every seat's words, "done" and
+   *  last verdict start over with it. */
+  function rollGrid(s) {
+    var b = gridFor(s.theme, s.rng);
+    s.rng = b.rng;
+    s.grid = b.grid.slice();
+    s.possible = b.possible;
+    s.themeOnGrid = b.hits;
+    s.found = {}; s.done = {}; s.acks = {};
+    s.order.forEach(function (id) { s.found[id] = []; s.done[id] = false; s.acks[id] = null; });
+  }
+
+  /** A playable grid beats an unplayable one; after that, more theme words wins. */
+  function better(a, b) {
+    if (a.ok !== b.ok) return a.ok;
+    if (a.hits !== b.hits) return a.hits > b.hits;
+    return a.words > b.words;
+  }
+
+  /** Accept or refuse one word. No points in here: nobody learns their score
+   *  mid-round, including from their own phone adding numbers up quietly. */
+  function submit(s, id, msg) {
+    var typed = String(msg.w != null ? msg.w : '').toLowerCase().replace(/[^a-z]/g, '');
+    var list = s.found[id];
+    var why = R.check(s.grid, typed, s.theme);
+    if (!why && list.indexOf(typed) !== -1) why = 'already';
+    if (!why) list.push(typed);
+    // The verdict, echoed privately with the phone's own submission number so it
+    // colours the right word. The number is the phone's, so it is checked: a
+    // missing or junk one must not put `undefined` or NaN into the state.
+    s.acks[id] = { n: (typeof msg.n === 'number' && isFinite(msg.n)) ? msg.n : null, why: why || null };
+  }
+
+  function everyoneDone(s) {
+    return s.order.length > 0 && s.order.every(function (id) { return s.done[id]; });
+  }
+
+  /** Lock the occasion in and roll the first grid for it. */
+  function chooseTheme(s, key) {
+    s.theme = R.themeOf(key);
+    rollGrid(s);                     // the first grid is chosen FOR the theme
+    s.phase = 'ready';
+    s.secondsLeft = READY_SECONDS;
+  }
+
+  function beginRound(s) {
+    s.phase = 'round';
+    s.secondsLeft = PLAY_SECONDS;
+  }
+
+  /* The reveal. Points land on the board one word at a time rather than all at
+   * once, because watching it climb IS the scoring. */
+  function endRound(s) {
+    s.rows = R.tally(s.found, s.theme).rows;
+    s.revealed = 0;
+    s.points = {};
+    s.order.forEach(function (id) { s.points[id] = 0; s.acks[id] = null; });
+    s.phase = 'tally';
+    s.secondsLeft = AFTER_REVEAL_SECONDS;
+  }
+
+  /** What a word is WORTH in time, before the budget is applied. */
+  function revealWeight(rows, at) {
+    var row = rows[at];
+    var ms = row.dup ? REVEAL_SHARED_MS : REVEAL_UNIQUE_MS;
+    ms += Math.max(0, row.w.length - 3) * REVEAL_PER_LETTER_MS;
+    if (row.theme) ms += REVEAL_THEME_MS;
+    // The turn: the first word nobody else found. Everything after this is
+    // somebody pulling ahead, so the room gets a moment to notice it starting.
+    if (!row.dup && at > 0 && rows[at - 1].dup) ms += REVEAL_TURN_MS;
+    return ms;
+  }
+
+  /** Fit the whole running order into the budget, keeping its shape. Derived
+   *  from the rows whenever it is needed, so it never has to be stored. */
+  function revealPlan(rows) {
+    var raw = rows.map(function (_, at) { return revealWeight(rows, at); });
+    var total = raw.reduce(function (a, b) { return a + b; }, 0);
+    var scale = total > REVEAL_BUDGET_MS ? REVEAL_BUDGET_MS / total : 1;
+    return raw.map(function (ms) { return Math.max(REVEAL_MIN_MS, Math.round(ms * scale)); });
+  }
+
+  function reading(s) { return s.phase === 'tally' && s.revealed < s.rows.length; }
+
+  function revealNext(s) {
+    if (s.revealed >= s.rows.length) return false;
+    var row = s.rows[s.revealed++];
+    for (var i = 0; i < row.by.length; i++) {
+      s.points[row.by[i]] += row.value;
+      s.totals[row.by[i]] += row.value;
+    }
+    return true;
+  }
+
+  function recordRoundHistory(s) {
+    if (!s.points) return;
+    s.order.forEach(function (id) {
+      if (s.history[id].length <= s.round) s.history[id].push(s.points[id] || 0);
+    });
+  }
+
+  function nextRound(s) {
+    while (revealNext(s)) { /* never advance past unawarded points */ }
+    recordRoundHistory(s);
+    if (s.round + 1 >= ROUNDS) return finish(s);
+    s.round++;
+    s.rows = null; s.points = null; s.revealed = 0;
+    rollGrid(s);
+    s.phase = 'ready';
+    s.secondsLeft = READY_SECONDS;
+  }
+
+  function finish(s) {
+    recordRoundHistory(s);
+    s.phase = 'gameOver';
+  }
+
+  return FR.defineGame({
+    id: 'scramble',
+
+    init: function (players, seed) {
+      var s = {
+        /* The table picks an occasion before the first grid. It is one tap and the
+         * host makes it, so it costs a party nothing and it is the difference
+         * between a word game and a word game AT a baby shower. */
+        phase: 'setup', round: 0, theme: 'none',
+        order: players.map(function (p) { return p.id; }),
+        names: {}, emojis: {}, totals: {}, history: {},
+        grid: [], possible: 0, themeOnGrid: 0, secondsLeft: READY_SECONDS,
+        found: {}, done: {}, acks: {},
+        rows: null, points: null, revealed: 0,
+        rng: seed >>> 0
+      };
+      // The roster is set once: the shell keeps everyone seated for the whole game
+      // (a dropped phone pauses the table; it never leaves it).
+      players.forEach(function (p) {
+        s.names[p.id] = p.name; s.emojis[p.id] = p.emoji;
+        s.totals[p.id] = 0; s.history[p.id] = [];
+      });
+      rollGrid(s);                   // and every seat's words and "done" with it
+      return s;
+    },
+
+    phase: function (s) { return s.phase; },
+    players: function (s) { return s.order; },
+
+    intents: {
+      /* A traced word: playable, never enumerable. The bundle's bot.mjs supplies
+       * it in a playtest and explore.mjs's hiddenMoves in a walk, both using the
+       * same rules.js the host validates with. */
+      word: {
+        hidden: true, phase: 'round',
+        when: function (ctx) { return !ctx.state.done[ctx.from]; },
+        step: function (ctx) { submit(ctx.state, ctx.from, ctx.msg); }
+      },
+      /* "I'm out of ideas." Everyone done ends the round early — nobody wants to
+       * sit out the last thirty seconds of a grid they've finished with. */
+      done: {
+        phase: 'round',
+        when: function (ctx) { return !ctx.state.done[ctx.from]; },
+        step: function (ctx) {
+          var s = ctx.state;
+          s.done[ctx.from] = true;
+          if (everyoneDone(s)) endRound(s);
+        }
+      },
+      /* Only once the whole round has been read out. This used to be accepted
+       * mid-reveal, and every phone shows the button, so the first person to tap
+       * it jumped the room past words still being counted. */
+      next: {
+        phase: 'tally',
+        when: function (ctx) { return ctx.state.revealed >= ctx.state.rows.length; },
+        step: function (ctx) { nextRound(ctx.state); }
+      },
+      /* The occasion. Host-only — it is the host's party — but declared with
+       * `options` so the bots and the explorer pick every one, and every theme's
+       * scoring gets played rather than merely unit-tested. */
+      theme: {
+        host: true, phase: 'setup',
+        options: function () { return R.THEME_KEYS.map(function (k) { return { k: k }; }); },
+        step: function (ctx) { chooseTheme(ctx.state, ctx.msg.k); }
+      }
+    },
+
+    timers: function (s) {
+      if (s.phase === 'ready' || s.phase === 'round') return { clock: 1000 };
+      if (s.phase === 'tally') {
+        if (reading(s)) return { reveal: { key: s.revealed, delayMs: revealPlan(s.rows)[s.revealed] } };
+        return { clock: 1000 };
+      }
+      return {};
+    },
+
+    onTimer: function (ctx) {
+      var s = ctx.state;
+      if (ctx.name === 'reveal') { revealNext(s); return s; }
+      if (ctx.name === 'clock') {
+        s.secondsLeft = Math.max(0, s.secondsLeft - 1);
+        if (s.secondsLeft <= 0) {
+          if (s.phase === 'ready') beginRound(s);
+          else if (s.phase === 'round') endRound(s);
+          else if (s.phase === 'tally') nextRound(s);
+        }
+      }
+      return s;
+    },
+
+    publicView: function (s) {
+      /* Scores exist only once the round is over. Leaving them out of the
+       * broadcast is the thing itself — there is nothing on any phone, or any
+       * screen, to read them off. */
+      var scored = s.phase === 'tally' || s.phase === 'gameOver';
+      var t = R.THEMES[s.theme];
+      var counts = {};
+      s.order.forEach(function (id) { counts[id] = s.found[id].length; });
+      return {
+        phase: s.phase, round: s.round, rounds: ROUNDS,
+        names: s.names, emojis: s.emojis,
+        seats: s.order,
+        counts: counts, done: s.done,
+        // The grid is public — it is the thing everyone is looking at.
+        grid: s.grid, possible: s.possible,
+        /* The screen runs screen.js ALONE — no rules.js, no dictionary — so a
+         * theme's name, emoji and colours travel with the state rather than being
+         * looked up there. */
+        theme: s.theme, themeOnGrid: s.themeOnGrid,
+        themeName: t.name,
+        themeEmoji: t.emoji,
+        palette: t.palette,
+        themeBonus: R.THEME_BONUS,
+        themeChoices: s.phase === 'setup'
+          ? R.THEME_KEYS.map(function (k) {
+              // The TV shows the choice in its own colours, so each option carries
+              // them; they go away with the picker, one phase later.
+              return { k: k, name: R.THEMES[k].name, emoji: R.THEMES[k].emoji, palette: R.THEMES[k].palette };
+            })
+          : null,
+        secondsLeft: s.secondsLeft,
+        totals: scored ? s.totals : null,
+        // Only the words already read out. The rest are still somebody's secret.
+        rows: scored ? s.rows.slice(0, s.revealed) : null,
+        points: scored ? s.points : null,
+        revealed: scored ? s.revealed : 0,
+        totalRows: scored ? s.rows.length : 0,
+        unique: R.UNIQUE
+      };
+    },
+
+    /* Your words are yours until the round ends, and your last verdict with them. */
+    privateView: function (s, id) {
+      return { words: (s.found[id] || []).slice(), ack: s.acks[id] || null };
+    },
+
+    terminal: function (s) {
+      if (s.phase !== 'gameOver') return null;
+      var scores = {};
+      s.order.forEach(function (id) { scores[id] = s.totals[id] || 0; });
+      var result = FR.standings.byScore(scores, {
+        detail: function (id, n) {
+          var hist = s.history[id] || [];
+          return hist.length > 1
+            ? hist.map(function (p, idx) { return 'R' + (idx + 1) + ' +' + p; }).join(' · ')
+            : n + (n === 1 ? ' point' : ' points');
+        }
+      });
+      return {
+        winnerId: result.winnerId,
+        title: (s.names[result.winnerId] || 'Nobody') + ' saw the most',
+        standings: result.standings
+      };
+    }
+  });
+})();
