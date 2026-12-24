@@ -150,3 +150,6 @@ function resolution({ table }) {
 export default function liarsdiceInvariants(args) {
   return extra(args) || resolution(args) || ownHands(args) || liarsdiceInvariantsBase(args);
 }
+
+/* The bid being dialled in is a draft on the phone until it is sent. */
+export const hostLossIgnore = [/Quantity.*?Bid \d+ x \d/];

@@ -48,7 +48,7 @@
 (function (global) {
   'use strict';
 
-  var FR = { version: '2.0.0' };   // 2.0: games are FR.defineGame cores; FR.host, FR.deck, FR.seats removed
+  var FR = { version: '2.1.0' };   // 2.1: the host's game survives its page (checkpoints). 2.0: games are FR.defineGame cores; FR.host, FR.deck, FR.seats removed
 
   /* ------------------------------------------------------------------ *
    * FR.rng — seeded randomness
@@ -276,6 +276,8 @@
        *  clock must not creep forward on wall time between ticks. On a phone
        *  it extrapolates from the last state it saw. */
       now: function () { return timers ? nowMs : nowMs + (wall() - seenAt); },
+      /** Put the clock at a game time (a host page rebuilt from a checkpoint). */
+      set: function (ms) { nowMs = ms; seenAt = wall(); return api; },
       /** A deadline `seconds` from now, in game time. */
       deadlineIn: function (seconds) { return api.now() + seconds * 1000; },
       /** Note where the host's clock was when this state arrived. */
@@ -898,6 +900,30 @@
       var streamInterval = 0;
       var myId = Table.me.id;
 
+      /* THE HOST'S GAME SURVIVES ITS PAGE. iOS kills the web process of a phone that
+       * went to sleep, and a swipe kills the whole app; the authoritative game lived
+       * only in this closure, so either one silently dealt the table a new game. After
+       * every sync the shell is handed everything needed to carry on — the core's state,
+       * the game clock, and how long each armed timer had left, all from one instant —
+       * and a page the shell rebuilds is given it back as `restore`. Native-only and
+       * optional: with no __frShell (the Studio, an older app) nothing here runs. */
+      var shell = global.__frShell || null;
+      var dueAt = {};              // timer name -> game time it is due
+      var restoredLeft = null;     // timer name -> { key, ms }, while restoring
+      var toldPrivate = {};        // players who have ever been sent a private view
+      function gameMs() {
+        return typeof global.__frGameNow === 'function' ? global.__frGameNow() : Date.now();
+      }
+      function checkpoint() {
+        if (!shell || !shell.checkpoint) return;
+        var left = {};
+        Object.keys(armedTimers).forEach(function (name) {
+          left[name] = { key: armedTimers[name], ms: Math.max(0, dueAt[name] - gameMs()) };
+        });
+        shell.checkpoint({ v: 1, state: state, now: usesClock ? hostClock.now() : 0,
+                           timers: left, told: Object.keys(toldPrivate), ended: ended });
+      }
+
       function currentMeta() {
         return {
           hostId: myId,
@@ -930,8 +956,11 @@
       }
 
       function armDeclarativeTimer(name, rec) {
+        var was = restoredLeft && restoredLeft[name];
+        var delay = was && equalJson(was.key, rec.key) ? was.ms : rec.delayMs;
         armedTimers[name] = rec.key;
-        timers.after(name, rec.delayMs, function () {
+        dueAt[name] = gameMs() + delay;
+        timers.after(name, delay, function () {
           delete armedTimers[name];
           if (ended || !state) return;
           var res = core.stepTimer(state, name, currentMeta());
@@ -943,6 +972,11 @@
 
       function sync(forceBroadcast, effects) {
         if (!state) return;
+        syncViews(forceBroadcast, effects);
+        checkpoint();              // last: everything this step said is already on the wire
+      }
+
+      function syncViews(forceBroadcast, effects) {
         effects = effects || [];
         var meta = currentMeta();
         var hostPrivChanged = false;
@@ -956,6 +990,7 @@
           var privChanged = (priv !== null || lastPrivJSON[pid] !== undefined) && privJSON !== lastPrivJSON[pid];
           if (privChanged) {
             lastPrivJSON[pid] = privJSON;
+            toldPrivate[pid] = true;
             if (pid === myId) {
               privView = cloneJson(priv);
               hostPrivChanged = true;
@@ -1086,9 +1121,32 @@
         myId = Table.me.id;
         if (usesClock) hostClock.start();
         if (ui.onInit) ui.onInit({ clock: clientClock, Table: Table, players: seatedPlayers });
+        var saved = shell && shell.restore;
+        if (saved && saved.v === 1 && saved.state) { restore(saved); return; }
         state = core.init(seatedPlayers, Table.seed, currentMeta());
         sync(false);
       });
+
+      /** Carry on from a checkpoint. Every view is said again, to everybody: a phone may
+       *  have heard a step the checkpoint missed, and this is what puts it right. */
+      function restore(saved) {
+        state = cloneJson(saved.state);
+        ended = !!saved.ended;     // Table.endGame already fired: never twice
+        if (usesClock) hostClock.set(saved.now || 0);
+        (saved.told || []).forEach(function (pid) { toldPrivate[pid] = true; lastPrivJSON[pid] = null; });
+        restoredLeft = saved.timers || {};
+        // A TV may have come or gone while there was no page to tell.
+        if (!ended && spec.onScreensChange) state = core.stepScreensChange(state, Table.screens, currentMeta()).state;
+        sync(true);
+        restoredLeft = null;
+        if (ended) {
+          timers.cancelAll();
+          if (ui.onEnd) {
+            ui.onEnd(cloneJson(core.terminal(state, currentMeta())),
+                     { clock: clientClock, state: pubView, privateView: privView });
+          }
+        }
+      }
 
       Table.onMessage(function (from, msg) {
         // A tap after the end is refused like any other — counted, so a control left

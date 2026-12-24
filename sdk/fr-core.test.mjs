@@ -545,6 +545,77 @@ test('a phone plays what is addressed to it, live — and nothing during a muted
   assert.deepEqual(played, [['bang', false], ['yours', true]]);
 });
 
+section('FR.mountGame — the host\'s game survives its page');
+
+/** Mount `core` with a native shell behind it: returns the saved checkpoint too. */
+function mountWithShell(core, clock, restore, ui = {}) {
+  const h = fakeHostTable();
+  let saved = null;
+  globalThis.__frGameNow = () => clock.now;
+  globalThis.__frShell = { restore: restore ? JSON.parse(JSON.stringify(restore)) : null, checkpoint: cp => { saved = JSON.parse(JSON.stringify(cp)); } };
+  let m;
+  try { m = FR.mountGame(core, h.T, ui, { timers: FR.timers(clock) }); } finally { delete globalThis.__frShell; }
+  h.start();
+  return { h, m, saved: () => saved };
+}
+
+test('a rebuilt page has the same state and says every view again, privates first', () => {
+  const a = mountWithShell(holdCore(), fakeClock());
+  a.h.send('p1', { t: 'act' });
+  a.h.send('p0', { t: 'act' });
+  const before = a.m.getState();
+  const b = mountWithShell(holdCore(), fakeClock(), a.saved());
+  assert.deepEqual(b.m.getState(), before);
+  assert.deepEqual(b.h.wire.map(w => w.k === 'sendTo' ? 'priv:' + w.to : w.k), ['priv:p1', 'priv:p2', 'broadcast']);
+  b.h.send('p2', { t: 'act' });
+  assert.equal(b.m.getState().rev, before.rev + 1, 'and it plays on');
+});
+
+test('a hold resumes with exactly the time the checkpoint says it had left', () => {
+  const ca = fakeClock();
+  const a = mountWithShell(holdCore(), ca);
+  a.h.send('p1', { t: 'act', hold: true });
+  const cp = { ...a.saved() };
+  assert.equal(cp.timers.release.ms, 500);
+  cp.timers = { release: { ...cp.timers.release, ms: 120 } };
+  const cb = fakeClock(), b = mountWithShell(holdCore(), cb, cp);
+  cb.advance(119); assert.equal(b.m.getState().phase, 'hold');
+  cb.advance(1);   assert.equal(b.m.getState().phase, 'play');
+  b.h.send('p1', { t: 'act', hold: true });     // the NEXT hold is a full one
+  cb.advance(499); assert.equal(b.m.getState().phase, 'hold');
+  cb.advance(1);   assert.equal(b.m.getState().phase, 'play');
+});
+
+test('a finished game stays finished: no second endGame, no timers, taps refused', () => {
+  const core = () => defineGame({ ...holdCore().spec, clockStreamMs: s => s.phase === 'play' ? 250 : 0 });
+  const a = mountWithShell(core(), fakeClock());
+  a.h.send('p1', { t: 'act', win: true });
+  assert.equal(a.saved().ended, true);
+  const cb = fakeClock();
+  let end = null;
+  const b = mountWithShell(core(), cb, a.saved(), { onEnd: r => { end = r; } });
+  assert.equal(b.h.wire.filter(w => w.k === 'endGame').length, 0);
+  assert.equal(cb.armed, 0);
+  assert.equal(end.winnerId, 'p1');
+  b.h.send('p1', { t: 'act' });
+  assert.equal(b.m.getState().rev, a.m.getState().rev);
+});
+
+test('the game clock carries on from the checkpoint, not from zero', () => {
+  const core = () => defineGame({ ...holdCore().spec, useClock: true, publicView: (s, m) => ({ rev: s.rev, now: m.now }) });
+  const ca = fakeClock(), a = mountWithShell(core(), ca);
+  ca.advance(10000);
+  a.h.send('p1', { t: 'act' });
+  assert.equal(a.saved().now, 10000);
+  const b = mountWithShell(core(), fakeClock(), a.saved());
+  assert.equal(b.h.wire.at(-1).payload.s.now, 10000);
+});
+
+test('a checkpoint this library does not know is ignored: a new game, never a broken one', () => {
+  const b = mountWithShell(holdCore(), fakeClock(), { v: 99, state: { nonsense: true } });
+  assert.equal(b.m.getState().phase, 'play');
+});
+
 /* -------------------------------------------------------------------- */
 console.log(results.join('\n'));
 console.log(`\n${passed} passed, ${failed} failed`);

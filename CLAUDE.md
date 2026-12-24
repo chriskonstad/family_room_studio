@@ -27,6 +27,7 @@ by it — you do not have to remember these, but you do have to satisfy them:
 | A refused intent changes nothing | playtest `--hostile` |
 | Every control the phone offers sends something the host accepts; whenever the rules allow a move, the screen offers one | playtest `--ui` + every-turn control check |
 | A reconnect is invisible (warm) or rebuilds the same screen (cold) | playtest `--reconnect` |
+| The host's page or whole app dying loses nothing: same state, same time left on every timer, same screens | playtest `--host-loss` |
 | No phone shows what was sent privately to someone else | playtest (client leak watch) + the game's `invariants.mjs` |
 | Every phone screen fits at six device sizes: nothing clipped, overlapping, under the home bar, smaller than 44pt to tap, or **needing a scroll** | `harness/phone.mjs` (real WebKit) |
 | The TV/iPad screen fits, reads, and never draws anything private | `harness/screen.mjs` (non-interference probe) |
@@ -55,6 +56,12 @@ proven by `TableLinkTests`: worked edge cases — per-player streams, intent gap
 stale games, the intent outbox cap — plus randomized networks, one phone and a
 three-phone table, dropping and being killed at random over thousands of seeds.)
 
+The host's phone gets the same treatment. After every step `FR.mountGame` hands the
+shell a checkpoint (the core's state, the game clock, the time left on each timer); a page
+iOS killed is rebuilt from it, and a host whose whole app died resumes the room from disk.
+A game does nothing for this, and it works because the core is plain data: **anything the
+host's game keeps outside the core's state is gone after a rebuild.**
+
 The one thing a rebuilt page can lose is state that never crossed the wire — what
 the phone worked out for itself (a selected card, a local timer). Put anything the
 player must see after a rebuild into what the host sends (CAPTAIN echoes each tap
@@ -76,7 +83,7 @@ changed. See `FR-GAME.md`.
 | `sdk/fr-game.js` | `FR` — `FR.defineGame`/`FR.mountGame` (every game is a pure core + a thin shell) and what cores are built from: seeded `FR.rng`, `FR.pure.deck`/`.seats` (immutable), `FR.standings`, plus the `FR.timers`/`FR.clock` mountGame runs on. `sdk/fr-game.test.mjs` (building blocks) and `sdk/fr-core.test.mjs` (defineGame/mountGame) are its suites. |
 | `sdk/fr-feel.js` | Animations / haptics / sound. |
 | `sdk/fr-screen.js` | `FRScreen` — the SHARED SCREEN drawing vocabulary (see below). |
-| `harness/runner.mjs` | Boots N virtual phones on a virtual clock and models the shell: star routing, asynchronous in-order delivery, the table-wide pause (held until every absent phone is back), warm/cold reconnects with full history and muted replay. What it deliberately does not model is listed at the top of the file. |
+| `harness/runner.mjs` | Boots N virtual phones on a virtual clock and models the shell: star routing, asynchronous in-order delivery, the table-wide pause (held until every absent phone is back), warm/cold reconnects with full history and muted replay, the host's page or app dying (`hostDies`). What it deliberately does not model is listed at the top of the file. |
 | `harness/playtest.mjs` | Plays bundles to completion under bots in every mode and asserts the rules above. |
 | `harness/phone.mjs` | Rebuilds each phone, event for event, in real WebKit and measures its layout. |
 | `harness/screen.mjs` | Plays a game and draws its shared screen at six TV/iPad shapes. |
@@ -121,7 +128,7 @@ changed. See `FR-GAME.md`.
 ```sh
 node harness/playtest.mjs <key>                       # fuzz one bundle, all modes
 node harness/playtest.mjs <key> --games 200           # harder soak
-node harness/playtest.mjs <key> --seed N --players P [--hostile|--pause|--ui|--reconnect|--screens N|--toggle-screen] --verbose
+node harness/playtest.mjs <key> --seed N --players P [--hostile|--pause|--ui|--reconnect|--host-loss|--screens N|--toggle-screen] --verbose
 node harness/phone.mjs <key> [--shape se,i17] [--shots out/]
 node harness/mutants.mjs <key> [--verbose]
 ```
@@ -147,7 +154,9 @@ Per-bundle hooks, dropped beside `game.js`:
   you can from public state (HOLD'EM re-derives every pot from the revealed cards;
   STREAK re-scores every line). Read the wire (`table.wire('broadcast')`) to check
   every state, not only the latest. `export const reconnectIgnore = [/…/]` names
-  text a game knowingly recomputes after a rebuild (TEMPO's local HUD).
+  text a game knowingly recomputes after a rebuild (TEMPO's local HUD);
+  `hostLossIgnore` does the same for `--host-loss` (numbers patched in place, which the
+  DOM shim's text runs behind).
 - **`*.test.mjs`** — worked examples a property can't judge, discovered and run by
   check.mjs: `rules.test.mjs` (HOLD'EM's evaluator), `hands.test.mjs` (whole hands
   with a stacked deck via the runner's `beforeGame` hook), `rounds.test.mjs`
@@ -166,7 +175,7 @@ Per-bundle hooks, dropped beside `game.js`:
 
 The playtest also reports intents never legal / never sent across a batch,
 measured against the core's own intent table — an untested path, not noise. And
-every mode a batch rotates through (pause, reconnect, TV toggle) must actually
+every mode a batch rotates through (pause, reconnect, host loss, TV toggle) must actually
 happen in it: a short game that always ends before its pause lands fails the batch.
 
 ## The shared screen (Apple TV, an iPad, the Studio panel)

@@ -34,6 +34,9 @@
  *   --hostile    fire intents nobody's UI offered — out of turn, wrong phase, a ghost
  *   --pause      every phone freezes for 45s mid-game; nothing may move
  *   --ui         bots press the phone's real controls as well as declared moves
+ *   --host-loss  the host's own page dies (iOS killed the web process of a sleeping
+ *                phone) or its app is killed and resumed: the game carries on from the
+ *                last checkpoint with the same state, timers and screens
  *   --reconnect  a phone drops and the table pauses, as the shell does it; it comes
  *                back warm (its page survived: caught up, must be INVISIBLE to the
  *                game) or cold (the app was killed: rebuilt from the whole history,
@@ -201,7 +204,7 @@ function secretWatch(table) {
 export async function playOne(game, {
   seed = 1, players = 3, hostile = false, pause = false, ui = false,
   reconnect = false, screens, toggleScreen = false, maxTurns = null, verbose = false,
-  bot = null, invariants = null, observe = null, reconnectIgnore = [], onBoot = null
+  hostLoss = false, bot = null, invariants = null, observe = null, reconnectIgnore = [], hostLossIgnore = [], onBoot = null
 } = {}) {
   const r = rng(seed);
   // Decisions about the SHAPE of a run (who reconnects, when the TV comes on) come
@@ -247,6 +250,10 @@ export async function playOne(game, {
   let reconnected = null;       // { at, broadcasts } once the shadow is up
   let reconnectMode = null;
   let apart = null;             // { since, broadcasts, got, want } while it disagrees
+  // The host's page dies (or its whole app is killed and resumed) in some runs: half
+  // early, half later, for the same reason as the drops above.
+  const lossAt = hostLoss ? (shape() < 0.5 ? 2 + shape.int(4) : 2 + shape.int(25)) : 0;
+  let hostLost = null;          // 'page' | 'app' once it has happened
   const toggleAt = toggleScreen ? (2 + shape.int(40)) : 0;
   // A reconnect run drives the returning player through their own screen too. Their
   // phone keeps state of its own (MELTDOWN flips a switch locally the moment you tap
@@ -431,6 +438,32 @@ export async function playOne(game, {
       reconnected = { at: turns, broadcasts: table.wire('broadcast').length };
     }
 
+    // The host's phone sleeps and iOS kills its web process, or the app is swiped away
+    // and resumed. The game must carry on from exactly where it was: the core's state
+    // untouched, the same timers armed, and every phone showing what it showed.
+    if (lossAt && turns === lossAt) {
+      const app = shape() < 0.5;
+      const mask = (t) => reconnectIgnore.concat(hostLossIgnore).reduce((acc, re) => acc.replace(re, '…'), t);
+      const armed = () => JSON.stringify(Object.entries(table.hostArmed() || {}).sort());
+      const look = () => ids.map(id => mask(table.text(id)));
+      const before = { state: JSON.stringify(table.hostState()), armed: armed(), text: look() };
+      try { table.hostDies({ app }); } catch (e) { return fail(`threw when the host's ${app ? 'app' : 'page'} was rebuilt: ${e.message}`); }
+      hostLost = app ? 'app' : 'page';
+      const thrown = table.wire('throw').concat(table.wire('error'));
+      if (thrown.length) return fail(`${thrown[0].from} threw when the host's ${hostLost} was rebuilt: ${thrown[0].message.split('\n')[0]}`);
+      if (JSON.stringify(table.hostState()) !== before.state) return fail(`the host's ${hostLost} was rebuilt with a different game state`);
+      if (armed() !== before.armed) {
+        return fail(`the host's ${hostLost} was rebuilt with different timers: ${armed()} was ${before.armed}`);
+      }
+      const after = look();
+      for (let i = 0; i < ids.length; i++) {
+        if (after[i] !== before.text[i]) {
+          const [g, w] = firstDiff(after[i], before.text[i]);
+          return fail(`${ids[i]}'s phone changed when the host's ${hostLost} was rebuilt (turn ${turns}).\n          after:  "${g}"\n          before: "${w}"`);
+        }
+      }
+    }
+
     // A TV switched on — or off — mid-game. Only the host's game hears it; a game that
     // shows the phones something different with a screen in the room has to cope with
     // the room changing its mind.
@@ -591,7 +624,7 @@ export async function playOne(game, {
   const story = hash(JSON.stringify(said.map(e => [e.kind, e.to || '', scrubClocks(e.payload)])));
   if (verbose) console.log(`    seed ${seed}: ${turns} turns, winner ${result.winnerId}`
     + (ui ? `, pressed ${clicked.presses} controls (${clicked.intents} intents)` : ''));
-  return { ok: true, turns, result, sent, legal: legalSeen, vocab, fingerprint, story, declared: !!declared, reconnectMode,
+  return { ok: true, turns, result, sent, legal: legalSeen, vocab, fingerprint, story, declared: !!declared, reconnectMode, hostLost,
            pausedAt, pauseAt, toggled, phases: phasesOf(table) };
 }
 
@@ -627,6 +660,7 @@ export function modesFor(i, opts, manifest) {
     pause: pin('pause', i % 4 === 2),
     ui: pin('ui', i % 3 === 0 && i % 4 !== 1),
     reconnect: pin('reconnect', i % 4 === 1),
+    hostLoss: pin('hostLoss', i % 4 === 3 || i % 8 === 0),
     // A game that can run with or without a TV is played both ways, half and half,
     // and every fifth game has the room change its mind partway through.
     screens: pin('screens', optional ? (i % 2) : defaultScreens(manifest)),
@@ -637,7 +671,7 @@ export function modesFor(i, opts, manifest) {
 function reproduce(game, f) {
   return `node harness/playtest.mjs ${game} --games 1 --seed ${f.seed} --players ${f.players}`
     + (f.hostile ? ' --hostile' : '') + (f.pause ? ' --pause' : '')
-    + (f.ui ? ' --ui' : '') + (f.reconnect ? ' --reconnect' : '')
+    + (f.ui ? ' --ui' : '') + (f.reconnect ? ' --reconnect' : '') + (f.hostLoss ? ' --host-loss' : '')
     + (f.screens !== undefined ? ` --screens ${f.screens}` : '') + (f.toggleScreen ? ' --toggle-screen' : '')
     + ' --verbose';
 }
@@ -672,14 +706,16 @@ export async function playtest(game, opts = {}) {
   // An optional `invariants.mjs` beside the bundle: game-specific properties the
   // generic checks can't know. ({table, players, done, result}) -> violation string
   // or null. See playtest/samples/passbomb/invariants.mjs for the shape.
-  let invariants = null, reconnectIgnore = [];
+  let invariants = null, reconnectIgnore = [], hostLossIgnore = [];
   const invPath = join(dir, 'invariants.mjs');
   if (existsSync(invPath)) {
     const mod = await import(pathToFileURL(invPath).href);
     invariants = mod.default;
-    reconnectIgnore = (mod.reconnectIgnore || []).map(re => new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g'));
+    const global = (list) => (list || []).map(re => new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g'));
+    reconnectIgnore = global(mod.reconnectIgnore);
+    hostLossIgnore = global(mod.hostLossIgnore);
   }
-  opts = { ...opts, bot, invariants, reconnectIgnore };
+  opts = { ...opts, bot, invariants, reconnectIgnore, hostLossIgnore };
 
   const games = opts.games || 40;
   const first = opts.seed || 1;
@@ -705,7 +741,7 @@ export async function playtest(game, opts = {}) {
    * passes, its twin comparison is between two identical games, and the batch is green
    * having tested nothing. One run missing it is a note; every run missing it is a
    * failure. [runs, exercised, first such run] per mode. */
-  const coverage = { pause: [0, 0, null], reconnect: [0, 0, null], toggleScreen: [0, 0, null] };
+  const coverage = { pause: [0, 0, null], reconnect: [0, 0, null], toggleScreen: [0, 0, null], hostLoss: [0, 0, null] };
   let completed = true;
 
   for (let i = 0; i < games; i++) {
@@ -727,6 +763,7 @@ export async function playtest(game, opts = {}) {
     };
     if (modes.pause) count('pause', res.pausedAt);
     if (modes.reconnect) count('reconnect', res.reconnectMode);
+    if (modes.hostLoss) count('hostLoss', res.hostLost);
     if (modes.toggleScreen) count('toggleScreen', res.toggled);
     if (modes.reconnect && !res.reconnectMode) {
       notes.push(`seed ${seed}: the game ended before its phone could drop — that seed's reconnect went untested`);
@@ -792,7 +829,7 @@ export async function playtest(game, opts = {}) {
     }
   }
   if (completed) {
-    const what = { pause: 'paused', reconnect: 'had a phone drop and come back', toggleScreen: 'switched a TV on or off' };
+    const what = { pause: 'paused', reconnect: 'had a phone drop and come back', toggleScreen: 'switched a TV on or off', hostLoss: 'lost the host page' };
     for (const [mode, [runs, did, first]] of Object.entries(coverage)) {
       if (runs && !did) {
         failures.push({ ...first,
@@ -840,12 +877,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     pause: args.includes('--pause') ? true : undefined,
     ui: args.includes('--ui') ? true : undefined,
     reconnect: args.includes('--reconnect') ? true : undefined,
+    hostLoss: args.includes('--host-loss') ? true : undefined,
     screens: flag('screens', undefined) === undefined ? undefined : Number(flag('screens')),
     toggleScreen: args.includes('--toggle-screen') ? true : undefined
   };
   // A reproduce command pins one run exactly; any mode it doesn't name is OFF.
   if (opts.games === 1 && args.includes('--seed')) {
-    for (const k of ['hostile', 'pause', 'ui', 'reconnect', 'toggleScreen']) {
+    for (const k of ['hostile', 'pause', 'ui', 'reconnect', 'hostLoss', 'toggleScreen']) {
       if (opts[k] === undefined) opts[k] = false;
     }
   }
@@ -886,7 +924,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       bad++;
       console.log(`  ✗ ${label} ${out.failures.length} failing:`);
       for (const f of out.failures) {
-        const tags = ['hostile', 'pause', 'ui', 'reconnect', 'toggleScreen'].filter(k => f[k]);
+        const tags = ['hostile', 'pause', 'ui', 'reconnect', 'hostLoss', 'toggleScreen'].filter(k => f[k]);
         console.log(`      seed ${f.seed}${tags.map(t => ` (${t})`).join('')}${f.screens ? ' (screen on)' : ''}: ${f.why}`);
         // The reproduce command must pin EVERYTHING the batch varied — player count and
         // every mode — or it replays a different game than the one that failed, which

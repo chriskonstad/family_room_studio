@@ -8,8 +8,13 @@
  * window), socket drops & seat-preserving reconnects, mid-game explicit leaves,
  * rematches, return-to-lobby, mid-game switchGame, stopWaiting, and shared TV screens.
  *
- * The boolean constants FixAwayLobbyBug, FixBundleFetchPauseBug, FixSwitchGameLeftBug
- * and FixBundleFailBug toggle the protocol fixes discovered by formal modeling (and
+ * A joiner whose game PAGE dies (iOS kills the web process of a sleeping phone) drops its
+ * own socket and rejoins cold: SocketDrop then ClientReconnect, nothing new. The host's
+ * page dying changes nothing here (FRRunner.tla: HostRebuild). The host's whole APP being
+ * killed and resumed is HostCrashRestore.
+ *
+ * The boolean constants FixAwayLobbyBug, FixBundleFetchPauseBug, FixSwitchGameLeftBug,
+ * FixBundleFailBug and FixBackgroundRejoinBug toggle the protocol fixes discovered by formal modeling (and
  * review of what the model left out):
  *   - Setting any of them to FALSE causes warpspec to produce a minimal counterexample
  *     violating NoWedgedLobbyWhenAllReady, NoActivePlayWhilePlayerNotReady,
@@ -25,7 +30,8 @@ CONSTANTS
     FixAwayLobbyBug,
     FixBundleFetchPauseBug,
     FixSwitchGameLeftBug,
-    FixBundleFailBug
+    FixBundleFailBug,
+    FixBackgroundRejoinBug
 
 VARIABLES
     hostPhase,
@@ -307,6 +313,53 @@ ClientReconnect(p) ==
              >>
 
 (*
+ * The same, but the app is still in the BACKGROUND: the link died and was redialled inside
+ * the ~30s grace window (the host's own phone blinked, wifi roamed). A rejoin clears the
+ * hold, so without the fix the table played on with nobody looking at that phone: the
+ * client must say `.away` again on the new socket.
+ *)
+ClientReconnectInBackground(p) ==
+    /\ clientConn[p] = "down"
+    /\ clientSeat[p] = p
+    /\ clientBg[p]
+    /\ p \in seated
+    /\ hostPhase \in {"lobby", "inGame"}
+    /\ clientConn' = [clientConn EXCEPT ![p] = "up"]
+    /\ clientSentAway' = [clientSentAway EXCEPT ![p] = FixBackgroundRejoinBug]
+    /\ LET missing == hostPhase = "inGame" /\ hostBundle \notin clientCachedBundles[p]
+       IN /\ clientPhase' = [clientPhase EXCEPT ![p] =
+                IF hostPhase = "lobby" THEN "inLobby" ELSE IF missing THEN "fetchingBundle" ELSE "inGame"]
+          /\ waitingReason' = [waitingReason EXCEPT ![p] =
+                IF FixBackgroundRejoinBug THEN "away" ELSE IF missing THEN "loading" ELSE "none"]
+    /\ UNCHANGED <<
+          hostPhase, hostBundle, hostGen, hostHasResult, hostSelfAway, seated,
+          clientSeat, clientBg, clientCachedBundles,
+          screenState, screenApproved, screenSawPrivate
+       >>
+
+(*
+ * The host's app is killed (swiped away, jetsammed) and the host taps Resume. The room
+ * comes back from disk under the same name and token: same seats, same game, a NEW link
+ * generation (so no phone can mistake the restored stream for the one it had), and every
+ * joiner's seat held until their phone, which has been redialling all along, is back.
+ *)
+HostCrashRestore ==
+    /\ hostPhase \in {"lobby", "inGame"}
+    /\ hostPhase = "inGame" => hostGen < MaxGen
+    /\ hostGen' = IF hostPhase = "inGame" THEN hostGen + 1 ELSE hostGen
+    /\ hostSelfAway' = FALSE
+    /\ waitingReason' = [p \in Joiners |->
+          IF p \in seated THEN (IF waitingReason[p] = "left" THEN "left" ELSE "lost") ELSE "none"]
+    /\ clientConn' = [p \in Joiners |-> "down"]
+    /\ clientSentAway' = [p \in Joiners |-> FALSE]
+    /\ screenState' = "off"
+    /\ UNCHANGED <<
+          hostPhase, hostBundle, hostHasResult, seated,
+          clientPhase, clientSeat, clientBg, clientCachedBundles,
+          screenApproved, screenSawPrivate
+       >>
+
+(*
  * Player explicitly taps "Leave" (forgets savedSeat).
  * In lobby: seat freed immediately. Mid-game: seat held as "left" until host returns to lobby.
  *)
@@ -518,6 +571,7 @@ Next ==
     \/ HostRestart
     \/ HostReturnToLobby
     \/ HostStopWaiting
+    \/ HostCrashRestore
     \/ ScreenConnect
     \/ HostAllowScreen
     \/ HostDenyScreen
@@ -531,6 +585,7 @@ Next ==
         \/ ClientForegroundAliveSocket(p)
         \/ SocketDrop(p)
         \/ ClientReconnect(p)
+        \/ ClientReconnectInBackground(p)
         \/ ClientLeaveExplicit(p)
         \/ HostPrivateSend(p)
 
@@ -542,7 +597,7 @@ NoActivePlayWhilePlayerNotReady ==
         ((\E p \in seated :
             \/ clientConn[p] /= "up"
             \/ clientPhase[p] /= "inGame"
-            \/ (clientBg[p] /\ clientSentAway[p]))
+            \/ clientBg[p])
          => HostPaused)
 
 \* 2. The lobby is never wedged waiting on a player who is connected and in the foreground.
