@@ -113,3 +113,8 @@ export default function fishbowlInvariants({ table, players, done, result }) {
   }
   return null;
 }
+
+/* Numbers patched in place (the phrase counters; the countdown, which sits right after the
+   scores): the DOM shim's text runs behind them. The host's state and the time left on its
+   timers are compared exactly, so a countdown that really moved still fails. */
+export const hostLossIgnore = [/\d+ phrases in the bowl/, /You’ve added \d+/, /· [^·]*?! (?:[^\s\d]+ \d+ )+\d+/];

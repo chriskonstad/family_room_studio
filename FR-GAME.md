@@ -214,6 +214,10 @@ function createGame(Table, root) {
 Controls send intents with `Table.send({ t: 'flip' })`, nothing else. The host's own phone
 runs the same `ui`, and its private view never crosses the wire.
 
+`mountGame` also checkpoints the host's game to the app after every step, so it survives
+iOS killing the page or the whole app. Nothing to write: just keep every fact of the game
+in the core's state, because a variable beside it does not come back.
+
 ---
 
 ## `explore.mjs`: what every reachable state must satisfy

@@ -115,3 +115,7 @@ function firstTapCounts({ table }) {
 export default function captainInvariants(args) {
   return firstTapCounts(args) || everyBroadcast(args) || phones(args);
 }
+
+/* The verdict line lists what everybody tapped, including players a phone remembers being
+ * in; a phone rebuilt from nothing but the current view only knows who is in now. */
+export const hostLossIgnore = [/[💥✅].*$/u];

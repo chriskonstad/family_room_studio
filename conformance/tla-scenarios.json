@@ -961,6 +961,270 @@
           }
         }
       ]
+    },
+    {
+      "name": "session-background-rejoin-and-host-restore",
+      "spec": "SessionProtocol",
+      "joiners": [
+        "p1",
+        "p2"
+      ],
+      "initialCached": {
+        "p1": [
+          "b1",
+          "b2"
+        ],
+        "p2": [
+          "b1",
+          "b2"
+        ]
+      },
+      "initial": {
+        "hostPhase": "lobby",
+        "hostBundle": "b1",
+        "hostGen": 0,
+        "hostHasResult": false,
+        "hostSelfAway": false,
+        "seated": [],
+        "waitingReason": {
+          "p1": "none",
+          "p2": "none"
+        },
+        "clientPhase": {
+          "p1": "browsing",
+          "p2": "browsing"
+        },
+        "clientSeat": {
+          "p1": "none",
+          "p2": "none"
+        },
+        "clientConn": {
+          "p1": "down",
+          "p2": "down"
+        },
+        "clientBg": {
+          "p1": false,
+          "p2": false
+        },
+        "clientCachedBundles": {
+          "p1": [
+            "b1",
+            "b2"
+          ],
+          "p2": [
+            "b1",
+            "b2"
+          ]
+        },
+        "screenState": "off",
+        "screenApproved": false
+      },
+      "steps": [
+        {
+          "op": "JoinLobby",
+          "player": "p1",
+          "expect": {
+            "seated": [
+              "p1"
+            ]
+          }
+        },
+        {
+          "op": "JoinLobby",
+          "player": "p2",
+          "expect": {
+            "seated": [
+              "p1",
+              "p2"
+            ]
+          }
+        },
+        {
+          "op": "StartGame",
+          "expect": {
+            "hostPhase": "inGame",
+            "hostGen": 1,
+            "clientPhase": {
+              "p1": "inGame",
+              "p2": "inGame"
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "ClientBackground",
+          "player": "p1",
+          "expect": {
+            "clientBg": {
+              "p1": true,
+              "p2": false
+            },
+            "waitingReason": {
+              "p1": "away",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "SocketDrop",
+          "player": "p1",
+          "expect": {
+            "clientConn": {
+              "p1": "down",
+              "p2": "up"
+            },
+            "waitingReason": {
+              "p1": "away",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "ClientReconnectInBackground",
+          "player": "p1",
+          "expect": {
+            "clientConn": {
+              "p1": "up",
+              "p2": "up"
+            },
+            "clientBg": {
+              "p1": true,
+              "p2": false
+            },
+            "waitingReason": {
+              "p1": "away",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "ClientForegroundAliveSocket",
+          "player": "p1",
+          "expect": {
+            "clientBg": {
+              "p1": false,
+              "p2": false
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "HostCrashRestore",
+          "expect": {
+            "hostPhase": "inGame",
+            "hostGen": 2,
+            "seated": [
+              "p1",
+              "p2"
+            ],
+            "clientConn": {
+              "p1": "down",
+              "p2": "down"
+            },
+            "clientSeat": {
+              "p1": "p1",
+              "p2": "p2"
+            },
+            "clientPhase": {
+              "p1": "inGame",
+              "p2": "inGame"
+            },
+            "waitingReason": {
+              "p1": "lost",
+              "p2": "lost"
+            }
+          }
+        },
+        {
+          "op": "ClientReconnect",
+          "player": "p1",
+          "expect": {
+            "clientConn": {
+              "p1": "up",
+              "p2": "down"
+            },
+            "clientPhase": {
+              "p1": "inGame",
+              "p2": "inGame"
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "lost"
+            }
+          }
+        },
+        {
+          "op": "ClientReconnect",
+          "player": "p2",
+          "expect": {
+            "clientConn": {
+              "p1": "up",
+              "p2": "up"
+            },
+            "clientPhase": {
+              "p1": "inGame",
+              "p2": "inGame"
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "HostReturnToLobby",
+          "expect": {
+            "hostPhase": "lobby",
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "inLobby"
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "HostCrashRestore",
+          "expect": {
+            "hostPhase": "lobby",
+            "hostGen": 2,
+            "seated": [
+              "p1",
+              "p2"
+            ],
+            "clientConn": {
+              "p1": "down",
+              "p2": "down"
+            },
+            "waitingReason": {
+              "p1": "lost",
+              "p2": "lost"
+            }
+          }
+        },
+        {
+          "op": "ClientReconnect",
+          "player": "p1",
+          "expect": {
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "inLobby"
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "lost"
+            }
+          }
+        }
+      ]
     }
   ]
 }

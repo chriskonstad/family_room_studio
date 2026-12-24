@@ -166,10 +166,11 @@ for (const spec of SPECS) {
 /* ------------------------------------------- 3. TLA+ protocol mutants --- */
 
 const PROTOCOL_MUTANTS = [
-  { flag: 'FixAwayLobbyBug',       wantInvariant: 'NoWedgedLobbyWhenAllReady' },
+  { flag: 'FixAwayLobbyBug',       wantInvariant: 'NoActivePlayWhilePlayerNotReady' },
   { flag: 'FixBundleFetchPauseBug', wantInvariant: 'NoActivePlayWhilePlayerNotReady' },
   { flag: 'FixSwitchGameLeftBug',  wantInvariant: 'NoZombieLeftInLobby' },
-  { flag: 'FixBundleFailBug',      wantInvariant: 'HonestLoadingHold' }
+  { flag: 'FixBundleFailBug',      wantInvariant: 'HonestLoadingHold' },
+  { flag: 'FixBackgroundRejoinBug', wantInvariant: 'NoActivePlayWhilePlayerNotReady' }
 ];
 const baseSessionCfg = readFileSync(join(HERE, 'SessionProtocol.cfg'), 'utf8');
 for (const m of PROTOCOL_MUTANTS) {
@@ -552,15 +553,15 @@ if (existsSync(tracesDir)) {
     // Each message is stamped with the sync that sent it: everything new on the wire
     // since the last observation came from the one step just taken.
     const stamped = { p1: [], p2: [] };
-    let seen = 0;
+    let seen = 0, life = 0;
     const chanOf = c => {
       const wire = r.wire();
       const n = r.hostState().n;
       for (; seen < wire.length; seen++) {
         const e = wire[seen];
         for (const id of CLIENTS) {
-          if (e.kind === 'broadcast') stamped[id].push({ k: 'pub', v: e.payload.s.pv, fx: !!e.payload.fx, s: n });
-          else if (e.kind === 'sendTo' && e.to === id) stamped[id].push({ k: 'priv', v: e.payload.p.q, fx: !!e.payload.fx, s: n });
+          if (e.kind === 'broadcast') stamped[id].push({ k: 'pub', v: e.payload.s.pv, fx: !!e.payload.fx, s: n, l: life });
+          else if (e.kind === 'sendTo' && e.to === id) stamped[id].push({ k: 'priv', v: e.payload.p.q, fx: !!e.payload.fx, s: n, l: life });
         }
       }
       return stamped[c].slice();
@@ -588,7 +589,7 @@ if (existsSync(tracesDir)) {
           declared: { ta: ver(s.decl.ta), tb: ver(s.decl.tb) },
           armed: { ta: ver(armedNow.ta), tb: ver(armedNow.tb) },
           endGames: r.wire('endGame').length, refused: r.refusedTotal(),
-          chan, applied, away: { ...away }, cliPub, cliPriv, played, screenPub: s.pv
+          chan, applied, away: { ...away }, cliPub, cliPriv, played, screenPub: s.pv, life
         }
       };
     };
@@ -597,6 +598,17 @@ if (existsSync(tracesDir)) {
       const s = r.hostState();
       const anyAway = CLIENTS.some(c => away[c]);
       const roll = rnd();
+      // The host's page dies, or its whole app: with phones away and without, frozen,
+      // mid-hold, and after the end.
+      if (rnd() < 0.08) {
+        const app = rnd() < 0.5;
+        CLIENTS.forEach(chanOf);
+        life++;
+        if (app) { stamped.p1 = []; stamped.p2 = []; away.p1 = away.p2 = false; }
+        r.hostDies({ app });
+        trace.push(observe(app ? 'HostRestore' : 'HostRebuild'));
+        continue;
+      }
       if (anyAway) {
         const c = CLIENTS.find(x => away[x]);
         const cold = rnd() < 0.5;
@@ -647,7 +659,7 @@ if (existsSync(tracesDir)) {
     if (k > 0) {
       const bad = JSON.parse(JSON.stringify(longest.slice(0, k + 1)));
       const st = bad[k].state;
-      for (const c of CLIENTS) st.chan[c].push({ k: 'pub', v: st.pubVer, fx: false, s: st.step });
+      for (const c of CLIENTS) st.chan[c].push({ k: 'pub', v: st.pubVer, fx: false, s: st.step, l: st.life });
       for (const c of CLIENTS) if (!st.away[c]) st.applied[c] = st.chan[c].length;
       const tmp = mkdtempSync(join(tmpdir(), 'fr-tla-tamper-'));
       const p = join(tmp, 'tampered.jsonl');

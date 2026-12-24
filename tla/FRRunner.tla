@@ -45,6 +45,7 @@ CONSTANTS
     Clients,       \* the other players: each has a message stream
     TimerNames,    \* names a core may declare
     MaxSteps,      \* bound on accepted steps (model size)
+    MaxLives,      \* how many times the host's page may be rebuilt
     NoTimer        \* "not armed / not declared": any value outside 0..MaxSteps
 
 Players == {Host} \cup Clients
@@ -66,13 +67,15 @@ VARIABLES
     cliPub,      \* [Clients -> Nat] the public version the client's mountGame holds
     cliPriv,     \* [Clients -> Nat] the private version it holds
     played,      \* [Clients -> Nat] effect-carrying messages the client's page has played
-    screenPub    \* the public version the TV holds
+    screenPub,   \* the public version the TV holds
+    life         \* how many times the host's page has been rebuilt
 
 vars == <<phase, step, pubVer, privVer, declared, armed, endGames, refused,
-          chan, applied, away, cliPub, cliPriv, played, screenPub>>
+          chan, applied, away, cliPub, cliPriv, played, screenPub, life>>
 
-\* k: kind; v: the view version it carries; fx: carries effects; s: the sync that sent it
-Msg == [k: {"pub", "priv"}, v: 0..MaxSteps, fx: BOOLEAN, s: 0..MaxSteps]
+\* k: kind; v: the view version it carries; fx: carries effects; s: the sync that sent it;
+\* l: which life of the host's page said it
+Msg == [k: {"pub", "priv"}, v: 0..MaxSteps, fx: BOOLEAN, s: 0..MaxSteps, l: 0..MaxLives]
 
 TypeOK ==
     /\ phase \in {"play", "frozen", "over"}
@@ -90,6 +93,7 @@ TypeOK ==
     /\ cliPriv \in [Clients -> 0..MaxSteps]
     /\ played \in [Clients -> Nat]
     /\ screenPub \in 0..MaxSteps
+    /\ life \in 0..MaxLives
 
 \* Apply chan[c][from..Len] onto (pub, priv): what a page holds after replaying it,
 \* and how many of those messages carried effects.
@@ -113,13 +117,14 @@ Init ==
     /\ armed = declared
     /\ endGames = 0
     /\ refused = 0
-    /\ chan = [c \in Clients |-> << [k |-> "priv", v |-> 0, fx |-> FALSE, s |-> 0], [k |-> "pub", v |-> 0, fx |-> FALSE, s |-> 0] >>]
+    /\ chan = [c \in Clients |-> << [k |-> "priv", v |-> 0, fx |-> FALSE, s |-> 0, l |-> 0], [k |-> "pub", v |-> 0, fx |-> FALSE, s |-> 0, l |-> 0] >>]
     /\ applied = [c \in Clients |-> 2]
     /\ away = [c \in Clients |-> FALSE]
     /\ cliPub = [c \in Clients |-> 0]
     /\ cliPriv = [c \in Clients |-> 0]
     /\ played = [c \in Clients |-> 0]
     /\ screenPub = 0
+    /\ life = 0
 
 (*
  * One accepted core step (an intent or a timer firing) followed by mountGame's sync:
@@ -139,8 +144,8 @@ Sync(pubChanged, privChanged, nextPhase, nextDecl, armedBefore, fxAll, fxTo) ==
         sendPub     == pubChanged \/ fxAll
         \* 1. private views (changed, or carrying a personal effect; never the host's),
         \* 2. the public view (changed, or carrying effects for everyone) — in that order.
-        out(c)  == (IF sendPriv(c) THEN << [k |-> "priv", v |-> newPriv[c], fx |-> c \in fxTo, s |-> n] >> ELSE << >>)
-                   \o (IF sendPub THEN << [k |-> "pub", v |-> newPub, fx |-> fxAll, s |-> n] >> ELSE << >>)
+        out(c)  == (IF sendPriv(c) THEN << [k |-> "priv", v |-> newPriv[c], fx |-> c \in fxTo, s |-> n, l |-> life] >> ELSE << >>)
+                   \o (IF sendPub THEN << [k |-> "pub", v |-> newPub, fx |-> fxAll, s |-> n, l |-> life] >> ELSE << >>)
         newChan == [c \in Clients |-> chan[c] \o out(c)]
     IN /\ step' = n
        /\ phase' = nextPhase
@@ -162,7 +167,7 @@ Sync(pubChanged, privChanged, nextPhase, nextDecl, armedBefore, fxAll, fxTo) ==
        \* a connected page plays the effects it is handed, as they arrive
        /\ played' = [c \in Clients |-> IF away[c] THEN played[c] ELSE played[c] + FxCount(out(c))]
        /\ screenPub' = newPub
-       /\ UNCHANGED <<refused, away>>
+       /\ UNCHANGED <<refused, away, life>>
 
 \* What a step may declare next: each timer keeps its key, takes a new one, or clears.
 \* Using a static mode function instead of a runtime set comprehension keeps Metal GPU
@@ -191,7 +196,7 @@ RefuseIntent ==
     /\ refused < MaxSteps
     /\ refused' = refused + 1
     /\ UNCHANGED <<phase, step, pubVer, privVer, declared, armed, endGames,
-                   chan, applied, away, cliPub, cliPriv, played, screenPub>>
+                   chan, applied, away, cliPub, cliPriv, played, screenPub, life>>
 
 \* An armed timer fires (not while paused, never after the end). The core accepts it
 \* because it is declared with that key; mountGame forgets it, then syncs.
@@ -209,7 +214,7 @@ ClientDrop(c) ==
     /\ phase /= "over"
     /\ away' = [away EXCEPT ![c] = TRUE]
     /\ UNCHANGED <<phase, step, pubVer, privVer, declared, armed, endGames, refused,
-                   chan, applied, cliPub, cliPriv, played, screenPub>>
+                   chan, applied, cliPub, cliPriv, played, screenPub, life>>
 
 \* Warm: the page survived; it applies (and plays) the rest of its stream, live.
 ClientWarmRejoin(c) ==
@@ -221,7 +226,7 @@ ClientWarmRejoin(c) ==
           /\ cliPriv' = [cliPriv EXCEPT ![c] = r.priv]
           /\ played' = [played EXCEPT ![c] = @ + r.fx]
     /\ UNCHANGED <<phase, step, pubVer, privVer, declared, armed, endGames, refused,
-                   chan, screenPub>>
+                   chan, screenPub, life>>
 
 \* Cold: a fresh page replays the whole stream from the start — MUTED: it rebuilds the
 \* screen and plays no effect (they were felt when they happened).
@@ -235,9 +240,51 @@ ClientColdRebuild(c) ==
           \* a NEW page: it has played nothing, and its muted replay plays nothing
           /\ played' = [played EXCEPT ![c] = 0]
     /\ UNCHANGED <<phase, step, pubVer, privVer, declared, armed, endGames, refused,
-                   chan, screenPub>>
+                   chan, screenPub, life>>
+
+\* What a rebuilt host page says first: every view again, privates before the public.
+Again(c) == << [k |-> "priv", v |-> privVer[c], fx |-> FALSE, s |-> step, l |-> life + 1],
+               [k |-> "pub", v |-> pubVer, fx |-> FALSE, s |-> step, l |-> life + 1] >>
+
+(*
+ * The host's game page dies (iOS killed the web process of a sleeping phone) and is
+ * rebuilt from its last checkpoint: the core's state, the declared timers and what each
+ * had left are exactly what they were, endGame does not fire again, and every view is
+ * said again — an unchanged one too, because a phone may have heard a step the checkpoint
+ * missed. No effect is repeated. (The refusal count is the page's own, and starts over.)
+ *)
+HostRebuild ==
+    /\ life < MaxLives
+    /\ life' = life + 1
+    /\ refused' = 0
+    /\ chan' = [c \in Clients |-> chan[c] \o Again(c)]
+    /\ applied' = [c \in Clients |-> IF away[c] THEN applied[c] ELSE Len(chan[c]) + 2]
+    /\ cliPub' = [c \in Clients |-> IF away[c] THEN cliPub[c] ELSE pubVer]
+    /\ cliPriv' = [c \in Clients |-> IF away[c] THEN cliPriv[c] ELSE privVer[c]]
+    /\ screenPub' = pubVer
+    /\ UNCHANGED <<phase, step, pubVer, privVer, declared, armed, endGames, away, played>>
+
+(*
+ * The host's whole app is killed and resumed. As HostRebuild, but the streams start over
+ * (a new TableLink generation): every phone comes back cold, and all its new history
+ * holds is the views the restored page said.
+ *)
+HostRestore ==
+    /\ life < MaxLives
+    /\ life' = life + 1
+    /\ refused' = 0
+    /\ chan' = [c \in Clients |-> Again(c)]
+    /\ applied' = [c \in Clients |-> 2]
+    /\ away' = [c \in Clients |-> FALSE]
+    /\ cliPub' = [c \in Clients |-> pubVer]
+    /\ cliPriv' = [c \in Clients |-> privVer[c]]
+    /\ played' = [c \in Clients |-> 0]
+    /\ screenPub' = pubVer
+    /\ UNCHANGED <<phase, step, pubVer, privVer, declared, armed, endGames>>
 
 Next ==
+    \/ HostRebuild
+    \/ HostRestore
     \/ AcceptIntent
     \/ RefuseIntent
     \/ \E t \in TimerNames : FireTimer(t)
@@ -266,8 +313,9 @@ Converged ==
 \* No stream carries a broadcast of an unchanged public view, or a private view that
 \* didn't change, unless it carries effects: after the first sync, a message of a kind
 \* either has a newer version than the last of that kind, or has effects to deliver.
+\* (Within one life of the host's page: a rebuilt one says everything again, once.)
 NoRedundantSends == \A c \in Clients : \A i, j \in 3..Len(chan[c]) :
-    (i < j /\ chan[c][i].k = chan[c][j].k) => (chan[c][i].v < chan[c][j].v \/ chan[c][j].fx)
+    (i < j /\ chan[c][i].k = chan[c][j].k /\ chan[c][i].l = chan[c][j].l) => (chan[c][i].v < chan[c][j].v \/ chan[c][j].fx)
 
 \* No effect is ever played twice: a page plays at most the effects its stream carried.
 EffectsAtMostOnce == \A c \in Clients : played[c] <= FxCount(chan[c])
@@ -275,6 +323,6 @@ EffectsAtMostOnce == \A c \in Clients : played[c] <= FxCount(chan[c])
 \* Within a sync, the private message precedes the public one, and each sends at most
 \* one of each kind to a phone.
 PrivBeforePub == \A c \in Clients : \A i, j \in 1..Len(chan[c]) :
-    (i < j /\ chan[c][i].s = chan[c][j].s) => (chan[c][i].k = "priv" /\ chan[c][j].k = "pub")
+    (i < j /\ chan[c][i].s = chan[c][j].s /\ chan[c][i].l = chan[c][j].l) => (chan[c][i].k = "priv" /\ chan[c][j].k = "pub")
 
 ====

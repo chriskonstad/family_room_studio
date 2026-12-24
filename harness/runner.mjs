@@ -25,9 +25,9 @@
  * once after the unpause; the last endGame winning; the shell's team presets.
  * Not modelled: network latency (a message lands right after the task that sent it,
  * before any timer, as the Studio's microtasks do — on a device a timer due in the same
- * few milliseconds may win); a pause reaching each device a hop apart; the host's own
- * page going away (that ends the session on a device); the lobby, bundle transfer and
- * Play Again. Layout is phone.mjs's job.
+ * few milliseconds may win); a pause reaching each device a hop apart; the lobby,
+ * bundle transfer and Play Again. The host's own page dying, and its whole app being
+ * killed and resumed, ARE modelled: see hostDies. Layout is phone.mjs's job.
  *
  * The DOM shim is deliberately dumb. Games render by assigning innerHTML and reading back
  * buttons, so a shim only needs to make that not crash and let us see what was rendered —
@@ -455,6 +455,7 @@ export async function runGame(opts = {}) {
    * didn't (cold — iOS killed the app). Games never see any of it: no `leave`, no
    * resync handshake, a table that paused and carried on. */
   const history = {};          // playerId -> [{ from, payload }]
+  let checkpoint = null;       // the host page's last checkpoint, as the shell keeps it
 
   /* The router. This mirrors the shell's star topology: clients send only to the host,
      the host broadcasts to everyone (including itself) or targets one player. Getting
@@ -629,6 +630,15 @@ export async function runGame(opts = {}) {
       screens: isHost ? screens : undefined
     };
     sandbox.__cfg = Object.assign({}, cfg);
+    // What a native shell gives the host's page (TableBridge.sdkScript): somewhere to put
+    // a checkpoint after every step, and the last one back when the page is rebuilt.
+    // JSON both ways, as across the WebKit bridge.
+    if (isHost && !asShadow) {
+      sandbox.__frShell = {
+        restore: generation > 0 && checkpoint ? vm.runInContext(`(${checkpoint})`, sandbox) : null,
+        checkpoint: (cp) => { checkpoint = JSON.stringify(cp); }
+      };
+    }
     sandbox.__io = {
       send: (payload) => {
         // While a reloading page is coming up, what it sends is still on its way to
@@ -966,6 +976,33 @@ export async function runGame(opts = {}) {
       for (const payload of phone.ref.queue.splice(0)) bus.send(playerId, payload, true);
       drain();
       if (shadow) phone.ref.live = false;
+      return this;
+    },
+    /**
+     * The HOST's game page is gone, and comes back from its last checkpoint.
+     *
+     *   page (default) — iOS killed the web process of a phone that went to sleep. The
+     *     app, the seats and every other phone's page are untouched; a fresh host page is
+     *     handed the checkpoint and says every view again.
+     *   app — the whole app was killed and the host tapped Resume. A new TableLink
+     *     generation, so every phone comes back COLD, and its history is only what the
+     *     restored page has said: the current views, nothing before them.
+     */
+    hostDies({ app = false } = {}) {
+      drain();
+      const old = phones.get(hostId);
+      const info = roster.find(r => r.id === hostId);
+      const others = roster.filter(r => r.id !== hostId).map(r => r.id);
+      clock.clearOwner(old.owner);
+      if (app) {
+        for (const id of others) this.disconnect(id);
+        for (const id of others) history[id] = [];
+      }
+      const phone = bootPhone(info, old.generation + 1);
+      phone.fire('start', startRoster);
+      if (tablePaused()) sandboxPause(phone, true);
+      drain();
+      if (app) for (const id of others) { phones.get(id).seen = 0; this.reconnect(id, { cold: true }); }
       return this;
     },
     /**
