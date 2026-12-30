@@ -48,13 +48,17 @@ isn't in the zip.
 
 ## 3. Host it
 
-Pick your game and tap **Host**. Everyone else taps **Join a Game** and picks your
-room. Their phones download your game from yours as they join. You don't send them
-anything, and they don't install anything except Family Room. An Apple TV or an
-iPad attached as the shared screen gets the game the same way.
+Pick your game and tap **Host**. Everyone else opens Family Room and taps **Join**
+on your room, at the top of their screen. Their phones get your game from yours when
+the game starts. You don't send them anything, and they don't install anything except
+Family Room. An Apple TV or an iPad attached as the shared screen gets the game the
+same way.
 
-If a friend already has an older version of your game, their phone swaps it for the
-version the host is running. A table always plays one version.
+Friends play your copy without keeping it. It never replaces a game on their phone,
+not even another version of the same one: the table plays your version, theirs stays
+in their game list, and your copy is gone when they leave. Anyone who wants to keep
+it taps **⋯** at the top of the game, or in the lobby between games, and saves it.
+Otherwise, to host it themselves later, they need the zip from you.
 
 ## 4. Change it, then play again
 
@@ -64,7 +68,7 @@ version the host is running. A table always plays one version.
    code, and the table falls out of step.
 2. **Export again, and Add the new zip on the host's phone.** It replaces the old
    version. The app keeps one version of each game.
-3. **Host again.** Friends' phones pick up the new version as they join.
+3. **Host again.** Friends' phones pick up the new version when the game starts.
 
 Tidying up: an imported game has a trash button on its row in the game list.
 Built-in games don't.

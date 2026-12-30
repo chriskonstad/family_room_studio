@@ -362,6 +362,12 @@ HostCrashRestore ==
 (*
  * Player explicitly taps "Leave" (forgets savedSeat).
  * In lobby: seat freed immediately. Mid-game: seat held as "left" until host returns to lobby.
+ *
+ * A game the host sent is BORROWED, not installed: the phone plays it from a side folder
+ * and never writes it over its own library, and leaving throws the borrowed copies away
+ * (ClientSession.shutdown -> GameLibrary.clearBorrowed). What survives is the library,
+ * which may already hold any of them (built in, imported, or saved from a host on
+ * purpose), so the model keeps an arbitrary subset. Joining again re-fetches the rest.
  *)
 ClientLeaveExplicit(p) ==
     /\ clientConn[p] = "up"
@@ -377,9 +383,11 @@ ClientLeaveExplicit(p) ==
        ELSE
           /\ seated' = seated \ {p}
           /\ waitingReason' = [waitingReason EXCEPT ![p] = "none"]
+    /\ \E kept \in SUBSET clientCachedBundles[p] :
+          clientCachedBundles' = [clientCachedBundles EXCEPT ![p] = kept]
     /\ UNCHANGED <<
           hostPhase, hostBundle, hostGen, hostHasResult, hostSelfAway,
-          clientCachedBundles, screenState, screenApproved, screenSawPrivate
+          screenState, screenApproved, screenSawPrivate
        >>
 
 (*

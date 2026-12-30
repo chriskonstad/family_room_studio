@@ -1225,6 +1225,176 @@
           }
         }
       ]
+    },
+    {
+      "name": "session-borrowed-game-forgotten-on-leave",
+      "spec": "SessionProtocol",
+      "description": "p1 has only b2 in its library. The host's b1 is BORROWED for the game (fetched and played, never written over p1's library) and thrown away when p1 leaves: what survives the leave is the library (b2), so a later game of b1 fetches it again (StartGame's rule). The rejoin itself isn't scripted: the real host deals a returning phone a NEW seat id, which the harness's seat-per-player naming can't express.",
+      "joiners": [
+        "p1",
+        "p2"
+      ],
+      "initialCached": {
+        "p1": [
+          "b2"
+        ],
+        "p2": [
+          "b1",
+          "b2"
+        ]
+      },
+      "initial": {
+        "hostPhase": "lobby",
+        "hostBundle": "b1",
+        "hostGen": 0,
+        "hostHasResult": false,
+        "hostSelfAway": false,
+        "seated": [],
+        "waitingReason": {
+          "p1": "none",
+          "p2": "none"
+        },
+        "clientPhase": {
+          "p1": "browsing",
+          "p2": "browsing"
+        },
+        "clientSeat": {
+          "p1": "none",
+          "p2": "none"
+        },
+        "clientConn": {
+          "p1": "down",
+          "p2": "down"
+        },
+        "clientBg": {
+          "p1": false,
+          "p2": false
+        },
+        "clientCachedBundles": {
+          "p1": [
+            "b2"
+          ],
+          "p2": [
+            "b1",
+            "b2"
+          ]
+        },
+        "screenState": "off",
+        "screenApproved": false
+      },
+      "steps": [
+        {
+          "op": "JoinLobby",
+          "player": "p1",
+          "expect": {
+            "seated": [
+              "p1"
+            ],
+            "clientPhase": {
+              "p1": "inLobby",
+              "p2": "browsing"
+            },
+            "clientConn": {
+              "p1": "up",
+              "p2": "down"
+            }
+          }
+        },
+        {
+          "op": "StartGame",
+          "expect": {
+            "hostPhase": "inGame",
+            "hostGen": 1,
+            "clientPhase": {
+              "p1": "fetchingBundle",
+              "p2": "browsing"
+            },
+            "waitingReason": {
+              "p1": "loading",
+              "p2": "none"
+            }
+          }
+        },
+        {
+          "op": "CompleteBundleFetch",
+          "player": "p1",
+          "expect": {
+            "clientPhase": {
+              "p1": "inGame",
+              "p2": "browsing"
+            },
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            },
+            "clientCachedBundles": {
+              "p1": [
+                "b1",
+                "b2"
+              ],
+              "p2": [
+                "b1",
+                "b2"
+              ]
+            }
+          }
+        },
+        {
+          "op": "ClientLeaveExplicit",
+          "player": "p1",
+          "expect": {
+            "hostPhase": "inGame",
+            "seated": [
+              "p1"
+            ],
+            "clientPhase": {
+              "p1": "browsing",
+              "p2": "browsing"
+            },
+            "clientSeat": {
+              "p1": "none",
+              "p2": "none"
+            },
+            "clientConn": {
+              "p1": "down",
+              "p2": "down"
+            },
+            "waitingReason": {
+              "p1": "left",
+              "p2": "none"
+            },
+            "clientCachedBundles": {
+              "p1": [
+                "b2"
+              ],
+              "p2": [
+                "b1",
+                "b2"
+              ]
+            }
+          }
+        },
+        {
+          "op": "HostReturnToLobby",
+          "expect": {
+            "hostPhase": "lobby",
+            "seated": [],
+            "waitingReason": {
+              "p1": "none",
+              "p2": "none"
+            },
+            "clientCachedBundles": {
+              "p1": [
+                "b2"
+              ],
+              "p2": [
+                "b1",
+                "b2"
+              ]
+            }
+          }
+        }
+      ]
     }
   ]
 }
