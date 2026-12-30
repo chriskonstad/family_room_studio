@@ -789,4 +789,5 @@ A checklist. Violating these produces code that runs but misbehaves.
 - **Package:** click **Export .zip** in the studio (or zip the folder). That's your bundle.
 - **Ship:** in the Family Room app, **Add** (beside "Choose a game" on the home screen)
   imports the zip into the library; it then appears in "Choose a game" and can be hosted. Joiners who lack it pull it from the
-  host over the peer-to-peer link automatically.
+  host over the peer-to-peer link automatically. [PHONES.md](PHONES.md) walks through getting
+  the zip onto a phone and playing it with friends.

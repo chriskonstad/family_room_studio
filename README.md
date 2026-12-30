@@ -14,6 +14,7 @@ game. A **game** is just a bundle of HTML + JS + assets written against one inje
 | | |
 |---|---|
 | **[GAME-AUTHORING.md](GAME-AUTHORING.md)** | The complete author's guide — bundle/archive format, the full `Table` SDK, assets, a copy-paste starter game, and the rules every game must follow. Start here (and hand this to an LLM writing a game). |
+| **[PHONES.md](PHONES.md)** | **Test it on your phone, with friends** — get the `.zip` onto the host's phone, tap **Add**, host it. Only the host needs the file: everyone who joins gets the game from the host's phone. |
 | **[skills/game-dev/](skills/game-dev/SKILL.md)** | A Claude Code **skill** for game development — Claude follows the canonical dev/test/version/ship workflow and UX standards automatically. Its commands use `tools/…` paths, so it works as-is in a project that keeps this kit at `tools/` (the Family Room app links it into its `.claude/skills/`); anywhere else, adjust the paths. |
 | **[FR-GAME.md](FR-GAME.md)** | The `FR` game-structure library — seeded RNG, decks, seats and elimination, standings, timers, and a host reducer that refuses illegal intents. Written for a small model: cheat sheet, per-primitive rules, and a complete 40-line game to copy. |
 | **[sdk/](sdk/)** | The runtimes both harnesses inject: `table-sdk.js` (the ONE `Table` implementation, shared with the iOS shell), `fr-feel.js` (animations/haptics/sound), `fr-game.js` (structure). |
@@ -46,6 +47,12 @@ thing left that a Mac can tell you is how the game *feels*.
 
 ## Quick start
 
+**Nothing to install:** open the Studio at **https://studio.familyroom.konstad.me**, pick a
+sample, and play it across eight phones in the browser. The same docs, rendered, live at
+**https://familyroom.konstad.me/docs/**.
+
+To run it from a checkout instead:
+
 ```sh
 # serve the dev-kit ROOT, not playtest/ — the studio loads its runtimes from sdk/
 python3 -m http.server 8777
@@ -67,7 +74,8 @@ The whole kit is static files. Host it — `playtest/` with `sdk/` reachable bes
 GitHub Pages, Cloudflare Pages, Netlify, Vercel, or any static server (it needs
 `https`/`localhost` for the folder picker). To ship a finished game to players, export its
 `.zip` and load it into the Family Room app with **Add** (above the game list on the home
-screen); joiners who don't have it pull it from the host over the air.
+screen); joiners who don't have it pull it from the host over the air. The whole trip, step
+by step, is in [PHONES.md](PHONES.md).
 
 The native shell that runs these bundles on-device (Swift/SwiftUI, Network.framework
 peer-to-peer) lives in the main Family Room app repository; you don't need it to author or

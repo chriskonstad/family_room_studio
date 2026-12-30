@@ -61,7 +61,8 @@ directory picker or hot-reload.)
    re-boot with the new code (hot reload uses the retained directory handle).
 8. **Ship** — **Export .zip** packages the loaded bundle into the exact
    `id@version` zip the iOS shell imports (verified: `unzip -t` clean, `manifest.json` +
-   `index.html` + `game.js` at the root).
+   `index.html` + `game.js` at the root). To play it on real phones, see
+   [../PHONES.md](../PHONES.md): only the host's phone needs the zip.
 
 ## The Table SDK it injects
 
